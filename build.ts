@@ -13,6 +13,7 @@ const handlers = [
   { name: 'oauth-start', entry: 'src/handlers/instagram/oauth-start.ts' },
   { name: 'oauth-callback', entry: 'src/handlers/instagram/oauth-callback.ts' },
   { name: 'get-session', entry: 'src/handlers/auth/get-session.ts' },
+  { name: 'auth-handler', entry: 'src/handlers/auth/auth-handler.ts' },
 ];
 
 async function createZip(sourceFile: string, outZipPath: string): Promise<void> {
@@ -21,7 +22,7 @@ async function createZip(sourceFile: string, outZipPath: string): Promise<void> 
     const archive = archiver('zip', { zlib: { level: 9 } });
 
     output.on('close', () => resolve());
-    archive.on('error', (err) => reject(err));
+    archive.on('error', (err: any) => reject(err));
 
     archive.pipe(output);
     archive.file(sourceFile, { name: 'index.mjs' });
