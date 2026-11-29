@@ -1,7 +1,9 @@
 import { build } from 'esbuild';
 import fs from 'fs';
 import path from 'path';
-import archiver from 'archiver';
+import * as archiverPkg from 'archiver';
+
+const archiver = (archiverPkg as any).default || archiverPkg;
 
 const handlers = [
   { name: 'meta-verify', entry: 'src/handlers/webhooks/meta-verify.ts' },
