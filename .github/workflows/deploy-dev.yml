@@ -1,0 +1,126 @@
+name: Build & Upload Dev Services to S3
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch: # Allows you to manually trigger the pipeline from GitHub UI
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-upload:
+    name: Build Handlers & Sync Zips to S3
+    runs-on: ubuntu-latest
+
+    env:
+      STAGE: dev
+      AWS_REGION: ap-south-1
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+    steps:
+      # 1. Checkout the services repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # 2. Setup Node.js (matches Node 22 LTS)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # 3. Setup pnpm
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+          run_install: false
+
+      # 4. Cache pnpm store to make builds fast
+      - name: Get pnpm store directory
+        shell: bash
+        run: |
+          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+
+      - name: Setup pnpm cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      # 5. Install dependencies
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 6. Typecheck code
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      # 7. Run build.ts with esbuild (creates all zips in zips/)
+      - name: Build Lambda Bundles
+        run: pnpm run build
+
+      # 8. Configure AWS Credentials
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 9. Upload all zips to the S3 Artifact Bucket
+      - name: Sync Zips to S3
+        run: |
+          BUCKET_NAME="autodm-${{ env.STAGE }}-lambda-artifacts-${{ env.AWS_ACCOUNT_ID }}"
+          echo "Uploading zips to s3://$BUCKET_NAME/zips/ ..."
+          aws s3 cp zips/ s3://$BUCKET_NAME/zips/ --recursive
+
+      # 10. Update Lambda code directly so changes go live instantly!
+      - name: Update Lambda Code
+        run: |
+          BUCKET_NAME="autodm-${{ env.STAGE }}-lambda-artifacts-${{ env.AWS_ACCOUNT_ID }}"
+          
+          # List of all your lambda function names in AWS
+          FUNCTIONS=(
+            "autodm-${{ env.STAGE }}-auth-handler"
+            "autodm-${{ env.STAGE }}-meta-verify"
+            "autodm-${{ env.STAGE }}-meta-ingest"
+            "autodm-${{ env.STAGE }}-process-comment"
+            "autodm-${{ env.STAGE }}-list-automations"
+            "autodm-${{ env.STAGE }}-create-automation"
+            "autodm-${{ env.STAGE }}-delete-automation"
+            "autodm-${{ env.STAGE }}-oauth-start"
+            "autodm-${{ env.STAGE }}-oauth-callback"
+          )
+
+          MAPPING=(
+            "auth-handler"
+            "meta-verify"
+            "meta-ingest"
+            "process-comment"
+            "list-automations"
+            "create-automation"
+            "delete-automation"
+            "oauth-start"
+            "oauth-callback"
+          )
+
+          for i in "${!FUNCTIONS[@]}"; do
+            FN_NAME="${FUNCTIONS[$i]}"
+            ZIP_KEY="zips/${MAPPING[$i]}.zip"
+            
+            echo "Checking if function $FN_NAME exists in AWS..."
+            if aws lambda get-function --function-name "$FN_NAME" > /dev/null 2>&1; then
+              echo "Updating code for $FN_NAME from s3://$BUCKET_NAME/$ZIP_KEY"
+              aws lambda update-function-code \
+                --function-name "$FN_NAME" \
+                --s3-bucket "$BUCKET_NAME" \
+                --s3-key "$ZIP_KEY" > /dev/null
+            else
+              echo "Lambda $FN_NAME not yet created in CDK infra, skipping code update."
+            fi
+          done
