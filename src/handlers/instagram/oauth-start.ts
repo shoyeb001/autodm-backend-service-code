@@ -1,14 +1,29 @@
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { OAuthService } from '../../core/instagram/oauth.service.js';
+import { ensureOrgAccess, requireAuth } from '../../infra/auth/session-guard.js';
+import { apiError, apiSuccess } from '../../shared/utils/response.js';
 
 export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
-  const redirectUri = event.queryStringParameters?.redirectUri || 'https://api.yourdomain.com/api/v1/instagram/oauth/callback';
-  const url = OAuthService.getAuthorizationUrl(redirectUri);
+  try {
+    const ctx = await requireAuth(event);
+    const organizationId = event.queryStringParameters?.organizationId || ctx.defaultOrganizationId;
 
-  return {
-    statusCode: 302,
-    headers: {
-      Location: url,
-    },
-  };
+    await ensureOrgAccess(ctx.userId, organizationId);
+
+    const authorizationUrl = OAuthService.buildConnectUrl({
+      userId: ctx.userId,
+      organizationId,
+    });
+
+    if (event.queryStringParameters?.redirect === 'true') {
+      return {
+        statusCode: 302,
+        headers: { Location: authorizationUrl },
+      };
+    }
+
+    return apiSuccess({ authorizationUrl });
+  } catch (err: any) {
+    return apiError(err.message || 'Failed to start OAuth', err.statusCode || 500, err.code);
+  }
 };
