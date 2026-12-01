@@ -12,8 +12,6 @@ const handlers = [
   { name: 'list-automations', entry: 'src/handlers/automations/list-automations.ts' },
   { name: 'create-automation', entry: 'src/handlers/automations/create-automation.ts' },
   { name: 'delete-automation', entry: 'src/handlers/automations/delete-automation.ts' },
-  { name: 'oauth-start', entry: 'src/handlers/instagram/oauth-start.ts' },
-  { name: 'oauth-callback', entry: 'src/handlers/instagram/oauth-callback.ts' },
   { name: 'get-session', entry: 'src/handlers/auth/get-session.ts' },
   { name: 'auth-handler', entry: 'src/handlers/auth/auth-handler.ts' },
   { name: 'oauth-start', entry: 'src/handlers/instagram/oauth-start.ts' },

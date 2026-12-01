@@ -16,13 +16,16 @@ importers:
         version: 0.10.4
       better-auth:
         specifier: ^1.7.1
-        version: 1.7.28(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9))
+        version: 1.7.28(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0))
       dotenv:
         specifier: ^16.4.7
         version: 16.6.1
       drizzle-orm:
         specifier: ^0.45.2
-        version: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)
+        version: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0)
+      postgres:
+        specifier: ^4.2.0
+        version: 4.2.0
       ws:
         specifier: ^8.23.1
         version: 8.23.1
@@ -1346,6 +1349,10 @@ packages:
   postgres-range@1.1.4:
     resolution: {integrity: sha512-i/hbxIE9803Alj/6ytL7UHQxRvZkI9O4Sy+J3HGc4F4oo/2eQAjTSNJ0bfxyse3bH0nuVesCk+3IRLaMtG3H6w==}
 
+  postgres@4.2.0:
+    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
+    engines: {node: '>=18'}
+
   process-nextick-args@2.0.1:
     resolution: {integrity: sha512-3ouUOpQhtgrbOa17J7+uxOTpITYWaGP7/AhoR3+A+/1e9skrzelGi/dXzEYyvbxubEF6Wn2ypscTKiKJFFn1ag==}
 
@@ -1651,12 +1658,12 @@ snapshots:
       nanostores: 1.5.5
       zod: 4.6.7
 
-  '@better-auth/drizzle-adapter@1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9))':
+  '@better-auth/drizzle-adapter@1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0))':
     dependencies:
       '@better-auth/core': 1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5)
       '@better-auth/utils': 0.5.1
     optionalDependencies:
-      drizzle-orm: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)
+      drizzle-orm: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0)
 
   '@better-auth/kysely-adapter@1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.9)':
     dependencies:
@@ -2162,10 +2169,10 @@ snapshots:
 
   base64-js@1.5.1: {}
 
-  better-auth@1.7.28(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)):
+  better-auth@1.7.28(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0)):
     dependencies:
       '@better-auth/core': 1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5)
-      '@better-auth/drizzle-adapter': 1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9))
+      '@better-auth/drizzle-adapter': 1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0))
       '@better-auth/kysely-adapter': 1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)(kysely@0.29.9)
       '@better-auth/memory-adapter': 1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
       '@better-auth/mongo-adapter': 1.7.28(@better-auth/core@1.7.28(@better-auth/utils@0.5.1)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.18)(kysely@0.29.9)(nanostores@1.5.5))(@better-auth/utils@0.5.1)
@@ -2183,7 +2190,7 @@ snapshots:
       zod: 4.6.7
     optionalDependencies:
       drizzle-kit: 0.31.11
-      drizzle-orm: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)
+      drizzle-orm: 0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0)
     transitivePeerDependencies:
       - '@opentelemetry/api'
 
@@ -2251,11 +2258,12 @@ snapshots:
       esbuild: 0.25.12
       tsx: 4.23.15
 
-  drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9):
+  drizzle-orm@0.45.4(@neondatabase/serverless@0.10.4)(@types/pg@8.11.6)(kysely@0.29.9)(postgres@4.2.0):
     optionalDependencies:
       '@neondatabase/serverless': 0.10.4
       '@types/pg': 8.11.6
       kysely: 0.29.9
+      postgres: 4.2.0
 
   eastasianwidth@0.2.0: {}
 
@@ -2491,6 +2499,8 @@ snapshots:
   postgres-interval@3.0.0: {}
 
   postgres-range@1.1.4: {}
+
+  postgres@4.2.0: {}
 
   process-nextick-args@2.0.1: {}
 
