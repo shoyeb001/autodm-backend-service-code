@@ -16,6 +16,10 @@ const handlers = [
   { name: 'oauth-callback', entry: 'src/handlers/instagram/oauth-callback.ts' },
   { name: 'get-session', entry: 'src/handlers/auth/get-session.ts' },
   { name: 'auth-handler', entry: 'src/handlers/auth/auth-handler.ts' },
+  { name: 'oauth-start', entry: 'src/handlers/instagram/oauth-start.ts' },
+  { name: 'oauth-callback', entry: 'src/handlers/instagram/oauth-callback.ts' },
+  { name: 'list-ig-accounts', entry: 'src/handlers/instagram/list-accounts.ts' },
+  { name: 'disconnect-ig-account', entry: 'src/handlers/instagram/disconnect-account.ts' },
 ];
 
 async function createZip(sourceFile: string, outZipPath: string): Promise<void> {
