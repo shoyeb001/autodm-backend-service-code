@@ -73,7 +73,7 @@ export const authAccount = pgTable(
   'auth_account',
   {
     id: text('id').primaryKey(),
-    issuer: text('issuer').notNull(),
+    issuer: text('issuer').notNull().default('credential'),
     accountId: text('account_id').notNull(),
     providerId: text('provider_id').notNull(),
     userId: text('user_id')
