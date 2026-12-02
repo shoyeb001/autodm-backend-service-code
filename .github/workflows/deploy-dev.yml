@@ -87,7 +87,7 @@ jobs:
           # List of all your lambda function names in AWS
           FUNCTIONS=(
             "autodm-${{ env.STAGE }}-auth-handler"
-            "autodm-${{ env.STAGE }}-meta-verify"
+            "autodm-${{ env.STAGE }}-meta-webhook-verify"
             "autodm-${{ env.STAGE }}-meta-ingest"
             "autodm-${{ env.STAGE }}-process-comment"
             "autodm-${{ env.STAGE }}-list-automations"
@@ -95,6 +95,8 @@ jobs:
             "autodm-${{ env.STAGE }}-delete-automation"
             "autodm-${{ env.STAGE }}-oauth-start"
             "autodm-${{ env.STAGE }}-oauth-callback"
+            "autodm-${{ env.STAGE }}-list-ig-accounts"
+            "autodm-${{ env.STAGE }}-disconnect-ig-account"
           )
 
           MAPPING=(
@@ -107,6 +109,8 @@ jobs:
             "delete-automation"
             "oauth-start"
             "oauth-callback"
+            "list-ig-accounts"
+            "disconnect-ig-account"
           )
 
           for i in "${!FUNCTIONS[@]}"; do
