@@ -99,6 +99,10 @@ jobs:
             "autodm-${{ env.STAGE }}-disconnect-ig-account"
             "autodm-${{ env.STAGE }}-list-ig-media"
             "autodm-${{ env.STAGE }}-list-ig-stories"
+            "autodm-${{ env.STAGE }}-list-automations"
+            "autodm-${{ env.STAGE }}-create-automation"
+            "autodm-${{ env.STAGE }}-update-automation"
+            "autodm-${{ env.STAGE }}-delete-automation"
           )
 
           MAPPING=(
@@ -115,6 +119,10 @@ jobs:
             "disconnect-ig-account"
             "list-ig-media"
             "list-ig-stories"
+            "list-automations"
+            "create-automation"
+            "update-automation"
+            "delete-automation"
           )
 
           for i in "${!FUNCTIONS[@]}"; do
