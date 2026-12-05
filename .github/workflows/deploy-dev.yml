@@ -97,6 +97,8 @@ jobs:
             "autodm-${{ env.STAGE }}-oauth-callback"
             "autodm-${{ env.STAGE }}-list-ig-accounts"
             "autodm-${{ env.STAGE }}-disconnect-ig-account"
+            "autodm-${{ env.STAGE }}-list-ig-media"
+            "autodm-${{ env.STAGE }}-list-ig-stories"
           )
 
           MAPPING=(
@@ -111,6 +113,8 @@ jobs:
             "oauth-callback"
             "list-ig-accounts"
             "disconnect-ig-account"
+            "list-ig-media"
+            "list-ig-stories"
           )
 
           for i in "${!FUNCTIONS[@]}"; do
