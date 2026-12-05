@@ -170,4 +170,42 @@ export class OAuthService {
       throw new AppError('Instagram account not found in this organization.', 404, 'INSTAGRAM_ACCOUNT_NOT_FOUND');
     }
   }
+
+  static async listAccountMedia(organizationId: string, instagramAccountId: string) {
+    const { account, accessToken } = await this.getAccountWithToken(organizationId, instagramAccountId);
+    const items = await this.getClient().listMedia({
+      instagramUserId: account.instagramUserId,
+      accessToken
+    });
+
+    return items.filter((item) => item.mediaProductType == 'FEED' || item.mediaProductType === 'REELS');
+  }
+
+  static async listAccountStories(organizationId: string, instagramAccountId: string) {
+    const { account, accessToken } = await this.getAccountWithToken(organizationId, instagramAccountId);
+    const items = await this.getClient().listStories({
+      instagramUserId: account.instagramUserId,
+      accessToken,
+    });
+    return items.filter((item) => item.mediaProductType === 'STORY');
+  }
+
+  private static async getAccountWithToken(organizationId: string, instagramAccountId: string) {
+    const db = getDb();
+    const account = await db.query.instagramAccounts.findFirst({
+      where: and(
+        eq(schema.instagramAccounts.organizationId, organizationId),
+        eq(schema.instagramAccounts.id, instagramAccountId)
+      )
+    });
+
+    if (!account) {
+      throw new AppError('Instagram account not found in this organization', 404, 'INSTAGRAM_ACCOUNT_NOT_FOUND');
+    }
+
+    const accessToken = this.getEncryptionService().decrypt(account.encryptedAccessToken);
+    return { account, accessToken };
+  }
+
+
 }

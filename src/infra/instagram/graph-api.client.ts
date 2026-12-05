@@ -17,6 +17,17 @@ export interface InstagramProfile {
   accountType: string;
 }
 
+export interface InstagramMedia {
+  id: string;
+  caption: string | null;
+  mediaType: string;
+  mediaProductType: 'FEED' | 'REELS' | 'STORY' | null;
+  mediaUrl: string | null;
+  thumbnailUrl: string | null;
+  permalink: string | null;
+  timestamp: string | null;
+}
+
 export class MetaInstagramClient {
   private readonly graphApiVersion: string;
 
@@ -131,6 +142,62 @@ export class MetaInstagramClient {
       throw new Error(`Webhook subscription failed: ${JSON.stringify(data)}`);
     }
   }
+
+  //list media
+
+  async listMedia(input: {
+    instagramUserId: string;
+    accessToken: string;
+    limit?: number;
+  }): Promise<InstagramMedia[]> {
+    return this.fetchMediaCollection(`/${input.instagramUserId}/media`, input.accessToken, input.limit);
+  }
+
+  async listStories(input: {
+    instagramUserId: string;
+    accessToken: string;
+    limit?: number;
+  }): Promise<InstagramMedia[]> {
+    return this.fetchMediaCollection(`/${input.instagramUserId}/stories`, input.accessToken, input.limit, 'STORY');
+  }
+
+  private async fetchMediaCollection(
+    path: string,
+    accessToken: string,
+    limit = 50,
+    fallbackProductType: 'FEED' | 'REELS' | 'STORY' | null = null
+  ): Promise<InstagramMedia[]> {
+    const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}${path}`);
+    url.searchParams.set(
+      'fields',
+      'id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp'
+    );
+    url.searchParams.set('limit', String(limit));
+    url.searchParams.set('access_token', accessToken);
+    const response = await fetch(url);
+    const payload = (await response.json()) as any;
+    if (!response.ok) {
+      throw new Error(payload?.error?.message || `Instagram API request failed (${response.status})`);
+    }
+    return (payload.data ?? []).flatMap((item: any) => {
+      if (!item.id || !item.media_type) return [];
+      const rawProduct = item.media_product_type ?? fallbackProductType;
+      const mediaProductType =
+        rawProduct === 'FEED' || rawProduct === 'REELS' || rawProduct === 'STORY' ? rawProduct : null;
+      return [
+        {
+          id: String(item.id),
+          caption: item.caption ?? null,
+          mediaType: String(item.media_type),
+          mediaProductType,
+          mediaUrl: item.media_url ?? null,
+          thumbnailUrl: item.thumbnail_url ?? null,
+          permalink: item.permalink ?? null,
+          timestamp: item.timestamp ?? null,
+        },
+      ];
+    });
+  }
 }
 
 export async function sendDirectMessage({ instagramUserId = 'me', recipientId, message, accessToken }: SendDmParams) {
@@ -156,3 +223,4 @@ export async function sendDirectMessage({ instagramUserId = 'me', recipientId, m
 
   return response.json();
 }
+
