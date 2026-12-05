@@ -1,19 +1,23 @@
 import type { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { AutomationService } from '../../core/automations/automation.service.js';
+import { ensureOrgAccess, requireAuth } from '../../infra/auth/session-guard.js';
 import { apiError, apiSuccess } from '../../shared/utils/response.js';
 
 export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
   try {
-    const orgId = event.headers['x-organization-id'] || event.queryStringParameters?.organizationId;
+    const ctx = await requireAuth(event);
+    const organizationId = event.queryStringParameters?.organizationId || ctx.defaultOrganizationId;
     const automationId = event.pathParameters?.id;
 
-    if (!orgId || !automationId) {
-      return apiError('Missing orgId or automationId', 400);
+    if (!automationId) {
+      return apiError('Automation id is required', 400, 'BAD_REQUEST');
     }
 
-    const deleted = await AutomationService.delete(orgId, automationId);
-    return apiSuccess({ data: deleted });
+    await ensureOrgAccess(ctx.userId, organizationId);
+    await AutomationService.delete(organizationId, automationId);
+
+    return apiSuccess({ deleted: true });
   } catch (err: any) {
-    return apiError(err.message, 500);
+    return apiError(err.message || 'Failed to delete automation', err.statusCode || 500, err.code);
   }
 };
