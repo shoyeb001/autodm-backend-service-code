@@ -1,10 +1,41 @@
+import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
+
 export interface SendDmParams {
   instagramUserId?: string;
   recipientId: string;
   message: string;
   accessToken: string;
 }
+export interface DmButton {
+  label: string;
+  url: string;
+}
 
+export interface DmCarouselCard {
+  headline: string;
+  description: string;
+  imageUrl?: string;
+  buttonLabel: string;
+  buttonUrl: string;
+}
+
+export interface SendPrivateReplyInput {
+  instagramUserId: string;
+  accessToken: string;
+  commentId: string;
+  recipientId?: string;
+  message: string;
+  dmType?: 'BUTTON' | 'MESSAGE' | 'CAROUSEL';
+  headline?: string;
+  description?: string;
+  buttons?: DmButton[];
+  imageUrl?: string;
+  cards?: DmCarouselCard[];
+}
+export interface InstagramMessageResponse {
+  recipient_id?: string;
+  message_id?: string;
+}
 export interface InstagramTokenResponse {
   accessToken: string;
   userId?: string;
@@ -27,6 +58,23 @@ export interface InstagramMedia {
   permalink: string | null;
   timestamp: string | null;
 }
+
+const META_RATE_LIMIT_CODES = new Set<number>([4, 17, 32, 613]);
+
+export class InstagramApiError extends Error {
+  constructor(
+    public readonly code: string | number,
+    message: string,
+    public readonly retryable: boolean,
+    public readonly rateLimited = false,
+    public readonly retryAfterSeconds?: number
+  ) {
+    super(message);
+    this.name = 'InstagramApiError';
+  }
+}
+
+
 
 export class MetaInstagramClient {
   private readonly graphApiVersion: string;
@@ -143,6 +191,30 @@ export class MetaInstagramClient {
     }
   }
 
+  //get owner of the media
+
+  async getMediaOwner(input: {
+    mediaId: string;
+    accessToken: string;
+  }): Promise<{ id: string } | null> {
+    const startedAt = Date.now();
+    const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}/${input.mediaId}`);
+    url.searchParams.set('fields', 'id,owner');
+    url.searchParams.set('access_token', input.accessToken);
+    const response = await fetch(url);
+    const data = (await response.json()) as any;
+    if (!response.ok || !data?.owner?.id) {
+      logger.warn('meta.api.get_media_owner.miss', {
+        mediaId: input.mediaId,
+        httpStatus: response.status,
+        errorCode: data?.error?.code ?? null,
+        durationMs: Date.now() - startedAt,
+      });
+      return null;
+    }
+    return { id: String(data.owner.id) };
+  }
+
   //list media
 
   async listMedia(input: {
@@ -198,29 +270,170 @@ export class MetaInstagramClient {
       ];
     });
   }
-}
 
-export async function sendDirectMessage({ instagramUserId = 'me', recipientId, message, accessToken }: SendDmParams) {
-  const version = process.env.META_GRAPH_API_VERSION || 'v25.0';
-  const url = `https://graph.instagram.com/${version}/${instagramUserId}/messages`;
+  async sendPrivateReply(input: SendPrivateReplyInput): Promise<InstagramMessageResponse> {
+    const startedAt = Date.now();
+    const recipientMode = input.recipientId ? 'recipient_id' : 'comment_id';
+    const dmType = input.dmType || 'MESSAGE';
+    const url = `https://graph.instagram.com/${this.graphApiVersion}/${input.instagramUserId}/messages`;
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      recipient: { id: recipientId },
-      message: { text: message },
-    }),
-  });
+    logger.info('meta.api.send_private_reply.started', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      dmType,
+      commentId: input.commentId,
+    });
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Meta Graph API error (${response.status}): ${errorText}`);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        recipient: input.recipientId ? { id: input.recipientId } : { comment_id: input.commentId },
+        message: buildMessagePayload(input)
+      })
+    });
+    const rawText = await response.text();
+    let payload: any = {};
+    try {
+      payload = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      payload = {};
+    }
+    if (!response.ok || payload?.error || payload?.error_message) {
+      const numericCode = Number(payload?.error?.code ?? payload?.code);
+      const code = !Number.isNaN(numericCode) ? numericCode : response.status;
+      const rawMessage =
+        payload?.error?.message ??
+        payload?.error_message ??
+        `Instagram API error (${response.status})`;
+      const safeMessage = sanitizeLogMessage(rawMessage);
+      const rateLimited =
+        response.status === 429 ||
+        (!Number.isNaN(numericCode) && META_RATE_LIMIT_CODES.has(numericCode));
+      const retryAfterHeader = response.headers.get('retry-after');
+      const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
+      const retryAfterSeconds =
+        !Number.isNaN(parsedRetryAfter) && parsedRetryAfter > 0
+          ? Math.min(900, parsedRetryAfter)
+          : undefined;
+      const retryable =
+        rateLimited || Boolean(payload?.error?.is_transient) || response.status >= 500;
+
+      logger.error('meta.api.send_private_reply.failed', {
+        instagramUserId: input.instagramUserId,
+        recipientMode,
+        dmType,
+        httpStatus: response.status,
+        errorCode: code,
+        errorSubcode: payload?.error?.error_subcode ?? null,
+        errorMessage: safeMessage,
+        rateLimited,
+        retryable,
+        retryAfterSeconds: retryAfterSeconds ?? null,
+        durationMs: Date.now() - startedAt,
+      });
+
+      throw new InstagramApiError(code, safeMessage, retryable, rateLimited, retryAfterSeconds);
+    }
+
+    const result = payload as InstagramMessageResponse;
+
+    logger.info('meta.api.send_private_reply.succeeded', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      dmType,
+      messageId: result.message_id ?? null,
+      hasRecipientId: Boolean(result.recipient_id),
+      durationMs: Date.now() - startedAt,
+    });
+
+    return result;
   }
 
-  return response.json();
+}
+
+function buildMessagePayload(input: SendPrivateReplyInput) {
+  if (input.dmType === 'CAROUSEL' && input.cards && input.cards.length > 0) {
+    const elements = input.cards.slice(0, 3).flatMap((card) => {
+      const title = card.headline.trim() || input.message;
+      const url = card.buttonUrl.trim();
+      const label = card.buttonLabel.trim();
+      if (!title || !url || !label) return [];
+      const element: Record<string, unknown> = {
+        title,
+        buttons: [{ type: 'web_url', url, title: label }],
+        default_action: { type: 'web_url', url },
+      };
+      if (card.description?.trim()) {
+        element.subtitle = card.description.trim();
+      }
+      if (card.imageUrl?.trim()) {
+        element.image_url = card.imageUrl.trim();
+      }
+      return [element];
+    });
+    if (elements.length > 0) {
+      return {
+        attachment: {
+          type: 'template',
+          payload: {
+            template_type: 'generic',
+            elements,
+          },
+        },
+      };
+    }
+  }
+  const buttons = (input.buttons ?? []).slice(0, 3).flatMap((button) => {
+    const label = button.label.trim();
+    const url = button.url.trim();
+    return label && url ? [{ type: 'web_url', url, title: label }] : [];
+  });
+  if (input.dmType !== 'BUTTON' || buttons.length === 0) {
+    return { text: input.message.trim().slice(0, 1000) };
+  }
+  const title = input.headline?.trim() || input.message.trim().slice(0, 80);
+  const element: Record<string, unknown> = {
+    title,
+    buttons,
+    default_action: { type: 'web_url', url: buttons[0]!.url },
+  };
+  const subtitle = input.description?.trim();
+  if (subtitle) {
+    element.subtitle = subtitle;
+  }
+  const imageUrl = input.imageUrl?.trim();
+  if (imageUrl) {
+    element.image_url = imageUrl;
+  }
+  return {
+    attachment: {
+      type: 'template',
+      payload: {
+        template_type: 'generic',
+        elements: [element],
+      },
+    },
+  };
+}
+
+export async function sendDirectMessage({
+  instagramUserId = 'me',
+  recipientId,
+  message,
+  accessToken,
+}: SendDmParams) {
+  const client = new MetaInstagramClient();
+  return client.sendPrivateReply({
+    instagramUserId,
+    accessToken,
+    commentId: recipientId,
+    recipientId,
+    message,
+    dmType: 'MESSAGE',
+  });
 }
 

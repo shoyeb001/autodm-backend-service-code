@@ -15,6 +15,8 @@ export function getDb() {
       max: 1, // Keep 1 connection per Lambda instance
       prepare: false,
       ssl: 'require',
+      idle_timeout: 20, // close idle connection after 20s to reliece pooler pressure
+      connect_timeout: 10
     });
     dbInstance = drizzle({ client, schema });
   }
