@@ -7,7 +7,7 @@ import {
   type DmCarouselCard,
 } from '../../infra/instagram/graph-api.client.js';
 import { enqueueWebhookEvent } from '../../infra/sqs/queue.client.js';
-import { logger } from '../../shared/utils/logger.js';
+import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
 import { TokenEncryptionService } from '../../shared/utils/token-encryption.js';
 
 interface StoredTrigger {
@@ -47,11 +47,11 @@ interface CommentEventInput {
 interface ProcessCommentMessage {
   type?: 'PROCESS_INSTAGRAM_COMMENT';
   webhookEventId?: string;
-  eventId?: string; // legacy payload support
+  eventId?: string;
   instagramAccountId?: string;
   organizationId?: string;
   event?: CommentEventInput;
-  commentData?: Record<string, any>; // legacy payload support
+  commentData?: Record<string, any>;
 }
 
 interface SendDmMessage {
@@ -74,7 +74,7 @@ function computeRateLimitBackoffSeconds(attemptCount: number, retryAfterSeconds?
     const jitter = Math.floor(Math.random() * 5);
     return Math.min(900, retryAfterSeconds + jitter);
   }
-  const baseSeconds = 10 * Math.pow(2, Math.max(0, attemptCount - 1)); // 10, 20, 40, 80...
+  const baseSeconds = 10 * Math.pow(2, Math.max(0, attemptCount - 1));
   const jitter = Math.floor(Math.random() * 10);
   return Math.min(900, baseSeconds + jitter);
 }
@@ -83,45 +83,52 @@ function normalizeText(value: string): string {
   return value.trim().toLowerCase();
 }
 
-function matchesAutomationTrigger(input: CommentEventInput, trigger: StoredTrigger): boolean {
+function evaluateAutomationMatch(
+  input: CommentEventInput,
+  trigger: StoredTrigger
+): { matched: boolean; reason?: string } {
   if (trigger.mediaId && trigger.mediaId !== input.mediaId) {
-    return false;
+    return { matched: false, reason: 'media_id_mismatch' };
   }
 
   if (trigger.type === 'STORY_INTERACTION') {
-    if (input.field !== 'messages') return false;
-    if (input.mediaProductType !== 'STORY') return false;
+    if (input.field !== 'messages') {
+      return { matched: false, reason: 'expected_story_message_field' };
+    }
+    if (input.mediaProductType !== 'STORY') {
+      return { matched: false, reason: 'media_product_not_story' };
+    }
     if (trigger.storyReplyMode === 'ALL_REPLIES') {
-      return true;
+      return { matched: true };
     }
-  } else {
-    if (input.field === 'messages') {
-      return false;
-    }
+  } else if (input.field === 'messages') {
+    return { matched: false, reason: 'comment_trigger_ignored_message_field' };
   }
 
   const normalizedComment = normalizeText(input.text);
   const excludeKeywords = (trigger.excludeKeywords ?? []).map(normalizeText);
   if (excludeKeywords.some((k) => k && normalizedComment.includes(k))) {
-    return false;
+    return { matched: false, reason: 'excluded_keyword_present' };
   }
 
   if (trigger.mentionsOnly && !input.text.includes('@')) {
-    return false;
+    return { matched: false, reason: 'missing_mention' };
   }
 
   if (trigger.type === 'ALL_COMMENTS') {
-    return true;
+    return { matched: true };
   }
 
   const keywords = trigger.keywords?.length ? trigger.keywords : [trigger.keyword];
   const normalizedKeywords = keywords.map(normalizeText).filter(Boolean);
 
   if (trigger.type === 'COMMENT_EXACT') {
-    return normalizedKeywords.some((k) => normalizedComment === k);
+    const ok = normalizedKeywords.some((k) => normalizedComment === k);
+    return ok ? { matched: true } : { matched: false, reason: 'exact_keyword_mismatch' };
   }
 
-  return normalizedKeywords.some((k) => normalizedComment.includes(k));
+  const ok = normalizedKeywords.some((k) => normalizedComment.includes(k));
+  return ok ? { matched: true } : { matched: false, reason: 'keyword_mismatch' };
 }
 
 function normalizeLegacyEvent(message: ProcessCommentMessage): CommentEventInput | null {
@@ -158,10 +165,19 @@ export class DmSenderService {
 
   static async handleQueueMessage(message: WorkerQueueMessage): Promise<void> {
     if (message.type === 'SEND_INSTAGRAM_DM') {
+      logger.info('worker.message.route_dm_dispatch', {
+        webhookEventId: message.webhookEventId,
+        automationId: message.automationId,
+        instagramAccountId: message.instagramAccountId,
+      });
       await this.executeDmDispatch(message);
       return;
     }
 
+    logger.info('worker.message.route_comment_eval', {
+      webhookEventId: message.webhookEventId ?? message.eventId ?? null,
+      instagramAccountId: message.instagramAccountId ?? null,
+    });
     await this.processCommentEvent(message);
   }
 
@@ -171,7 +187,12 @@ export class DmSenderService {
     const event = normalizeLegacyEvent(message);
 
     if (!webhookEventId || !instagramAccountId || !organizationId || !event) {
-      logger.warn('Skipping malformed comment worker message', { webhookEventId });
+      logger.warn('worker.comment.malformed_message_skipped', {
+        hasWebhookEventId: Boolean(webhookEventId),
+        hasInstagramAccountId: Boolean(instagramAccountId),
+        hasOrganizationId: Boolean(organizationId),
+        hasEvent: Boolean(event),
+      });
       return;
     }
 
@@ -185,21 +206,36 @@ export class DmSenderService {
       ),
     });
 
-    logger.info('Evaluating active automations for event', {
+    logger.info('worker.comment.automations_loaded', {
       webhookEventId,
       instagramAccountId,
+      organizationId,
       field: event.field,
+      commentId: event.commentId,
       mediaId: event.mediaId,
+      mediaProductType: event.mediaProductType,
+      textLength: event.text.length,
       activeCount: activeAutomations.length,
     });
+
+    let matchedCount = 0;
 
     for (const auto of activeAutomations) {
       const trigger = auto.trigger as StoredTrigger;
       const action = auto.action as StoredAction;
 
-      if (!matchesAutomationTrigger(event, trigger)) {
+      const matchResult = evaluateAutomationMatch(event, trigger);
+      if (!matchResult.matched) {
+        logger.info('worker.automation.not_matched', {
+          webhookEventId,
+          automationId: auto.id,
+          triggerType: trigger.type,
+          reason: matchResult.reason,
+        });
         continue;
       }
+
+      matchedCount += 1;
 
       const executionState = await this.claimExecution({
         organizationId,
@@ -208,23 +244,42 @@ export class DmSenderService {
       });
 
       if (!executionState.shouldExecute) {
-        logger.info('Execution already completed or skipped, skipping', {
-          automationId: auto.id,
+        logger.info('worker.execution.already_handled', {
           webhookEventId,
+          automationId: auto.id,
+          executionId: executionState.executionId,
           status: executionState.status,
         });
         continue;
       }
 
+      logger.info('worker.automation.matched', {
+        webhookEventId,
+        automationId: auto.id,
+        triggerType: trigger.type,
+        executionId: executionState.executionId,
+        dmType: action.dmType || 'MESSAGE',
+      });
+
       const isLiveComment = event.field === 'live_comments';
       const configuredDelay = action.delaySeconds ?? 0;
       const effectiveDelay = isLiveComment ? 0 : configuredDelay;
 
+      if (isLiveComment && configuredDelay > 0) {
+        logger.warn('worker.live_comment.delay_overridden', {
+          webhookEventId,
+          automationId: auto.id,
+          configuredDelay,
+        });
+      }
+
       if (effectiveDelay > 0) {
         if (effectiveDelay > 900) {
-          logger.warn('Delay exceeds SQS 900s maximum; clamping to 900s', {
+          logger.warn('worker.dm.delay_clamped', {
+            webhookEventId,
             automationId: auto.id,
             configuredDelay,
+            clampedDelay: 900,
           });
         }
 
@@ -250,7 +305,8 @@ export class DmSenderService {
           effectiveDelay
         );
 
-        logger.info('Delayed Instagram DM scheduled via SQS', {
+        logger.info('worker.dm.delayed_scheduled', {
+          webhookEventId,
           automationId: auto.id,
           executionId: executionState.executionId,
           delaySeconds: Math.min(effectiveDelay, 900),
@@ -271,6 +327,12 @@ export class DmSenderService {
         action,
       });
     }
+
+    logger.info('worker.comment.evaluation_completed', {
+      webhookEventId,
+      evaluatedCount: activeAutomations.length,
+      matchedCount,
+    });
   }
 
   private static async claimExecution(input: {
@@ -330,6 +392,7 @@ export class DmSenderService {
   }
 
   private static async executeDmDispatch(job: SendDmMessage): Promise<void> {
+    const startedAt = Date.now();
     const db = getDb();
 
     let execution = await db.query.automationExecutions.findFirst({
@@ -340,9 +403,11 @@ export class DmSenderService {
     });
 
     if (execution?.status === 'SUCCESS' || execution?.status === 'SKIPPED') {
-      logger.info('DM execution already completed, skipping', {
-        automationId: job.automationId,
+      logger.info('worker.dm.already_completed', {
         webhookEventId: job.webhookEventId,
+        automationId: job.automationId,
+        executionId: execution.id,
+        status: execution.status,
       });
       return;
     }
@@ -362,6 +427,18 @@ export class DmSenderService {
         .returning();
       if (updated) execution = updated;
     }
+
+    const attemptCount = execution?.attemptCount ?? 1;
+
+    logger.info('worker.dm.dispatch_started', {
+      webhookEventId: job.webhookEventId,
+      automationId: job.automationId,
+      executionId: execution?.id ?? null,
+      instagramAccountId: job.instagramAccountId,
+      attemptCount,
+      dmType: job.action.dmType || 'MESSAGE',
+      recipientMode: job.recipientId ? 'recipient_id' : 'comment_id',
+    });
 
     try {
       const igAccount = await db.query.instagramAccounts.findFirst({
@@ -404,23 +481,24 @@ export class DmSenderService {
           .where(eq(schema.automationExecutions.id, execution.id));
       }
 
-      logger.info('Instagram DM sent successfully', {
+      logger.info('worker.dm.dispatch_succeeded', {
+        webhookEventId: job.webhookEventId,
         automationId: job.automationId,
-        executionId: execution?.id,
-        recipientId: reply.recipient_id,
-        messageId: reply.message_id,
+        executionId: execution?.id ?? null,
+        attemptCount,
+        messageId: reply.message_id ?? null,
+        hasRecipientId: Boolean(reply.recipient_id),
+        durationMs: Date.now() - startedAt,
       });
     } catch (err: any) {
-      const attemptCount = execution?.attemptCount ?? 1;
       const isApiError = err instanceof InstagramApiError;
       const retryable = isApiError ? err.retryable : false;
       const rateLimited = isApiError ? err.rateLimited : false;
       const hasAttemptsRemaining = attemptCount < MAX_DM_ATTEMPTS;
 
       const errorCode = isApiError ? String(err.code) : err?.name || 'UNKNOWN_ERROR';
-      const errorMessage = err?.message || 'Failed to send Instagram DM';
+      const errorMessage = sanitizeLogMessage(err);
 
-      // On Meta rate limit (429 or error codes 4/17/32/613), re-enqueue with jittered backoff
       if (rateLimited && hasAttemptsRemaining) {
         const delaySeconds = computeRateLimitBackoffSeconds(attemptCount, err.retryAfterSeconds);
 
@@ -442,25 +520,30 @@ export class DmSenderService {
           delaySeconds
         );
 
-        logger.warn('Meta API rate limit hit; scheduled jittered backoff retry', {
+        logger.warn('worker.dm.rate_limit_retry_scheduled', {
+          webhookEventId: job.webhookEventId,
           automationId: job.automationId,
-          executionId: execution?.id,
+          executionId: execution?.id ?? null,
           attemptCount,
           delaySeconds,
           errorCode,
+          durationMs: Date.now() - startedAt,
         });
         return;
       }
 
       const willRetryViaSqs = retryable && !rateLimited && hasAttemptsRemaining;
 
-      logger.error('Failed to send Instagram DM', {
+      logger.error('worker.dm.dispatch_failed', {
+        webhookEventId: job.webhookEventId,
         automationId: job.automationId,
-        executionId: execution?.id,
+        executionId: execution?.id ?? null,
         attemptCount,
+        rateLimited,
         willRetryViaSqs,
         errorCode,
         errorMessage,
+        durationMs: Date.now() - startedAt,
       });
 
       if (execution) {
@@ -475,7 +558,6 @@ export class DmSenderService {
           .where(eq(schema.automationExecutions.id, execution.id));
       }
 
-      // Let SQS retry non-rate-limit transient errors (5xx/network) via batchItemFailures
       if (willRetryViaSqs) {
         throw err;
       }

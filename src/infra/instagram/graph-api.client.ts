@@ -1,3 +1,5 @@
+import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
+
 export interface SendDmParams {
   instagramUserId?: string;
   recipientId: string;
@@ -195,12 +197,19 @@ export class MetaInstagramClient {
     mediaId: string;
     accessToken: string;
   }): Promise<{ id: string } | null> {
+    const startedAt = Date.now();
     const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}/${input.mediaId}`);
     url.searchParams.set('fields', 'id,owner');
     url.searchParams.set('access_token', input.accessToken);
     const response = await fetch(url);
     const data = (await response.json()) as any;
     if (!response.ok || !data?.owner?.id) {
+      logger.warn('meta.api.get_media_owner.miss', {
+        mediaId: input.mediaId,
+        httpStatus: response.status,
+        errorCode: data?.error?.code ?? null,
+        durationMs: Date.now() - startedAt,
+      });
       return null;
     }
     return { id: String(data.owner.id) };
@@ -263,7 +272,17 @@ export class MetaInstagramClient {
   }
 
   async sendPrivateReply(input: SendPrivateReplyInput): Promise<InstagramMessageResponse> {
+    const startedAt = Date.now();
+    const recipientMode = input.recipientId ? 'recipient_id' : 'comment_id';
+    const dmType = input.dmType || 'MESSAGE';
     const url = `https://graph.instagram.com/${this.graphApiVersion}/${input.instagramUserId}/messages`;
+
+    logger.info('meta.api.send_private_reply.started', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      dmType,
+      commentId: input.commentId,
+    });
 
     const response = await fetch(url, {
       method: 'POST',
@@ -280,16 +299,17 @@ export class MetaInstagramClient {
     let payload: any = {};
     try {
       payload = rawText ? JSON.parse(rawText) : {};
-    } catch (error) {
+    } catch {
       payload = {};
     }
     if (!response.ok || payload?.error || payload?.error_message) {
       const numericCode = Number(payload?.error?.code ?? payload?.code);
       const code = !Number.isNaN(numericCode) ? numericCode : response.status;
-      const message =
+      const rawMessage =
         payload?.error?.message ??
         payload?.error_message ??
-        `Instagram API error (${response.status}): ${rawText}`;
+        `Instagram API error (${response.status})`;
+      const safeMessage = sanitizeLogMessage(rawMessage);
       const rateLimited =
         response.status === 429 ||
         (!Number.isNaN(numericCode) && META_RATE_LIMIT_CODES.has(numericCode));
@@ -301,9 +321,36 @@ export class MetaInstagramClient {
           : undefined;
       const retryable =
         rateLimited || Boolean(payload?.error?.is_transient) || response.status >= 500;
-      throw new InstagramApiError(code, message, retryable, rateLimited, retryAfterSeconds);
+
+      logger.error('meta.api.send_private_reply.failed', {
+        instagramUserId: input.instagramUserId,
+        recipientMode,
+        dmType,
+        httpStatus: response.status,
+        errorCode: code,
+        errorSubcode: payload?.error?.error_subcode ?? null,
+        errorMessage: safeMessage,
+        rateLimited,
+        retryable,
+        retryAfterSeconds: retryAfterSeconds ?? null,
+        durationMs: Date.now() - startedAt,
+      });
+
+      throw new InstagramApiError(code, safeMessage, retryable, rateLimited, retryAfterSeconds);
     }
-    return payload as InstagramMessageResponse;
+
+    const result = payload as InstagramMessageResponse;
+
+    logger.info('meta.api.send_private_reply.succeeded', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      dmType,
+      messageId: result.message_id ?? null,
+      hasRecipientId: Boolean(result.recipient_id),
+      durationMs: Date.now() - startedAt,
+    });
+
+    return result;
   }
 
 }

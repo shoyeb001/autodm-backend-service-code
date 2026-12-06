@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { getDb, schema } from '../../infra/database/client.js';
 import { MetaInstagramClient } from '../../infra/instagram/graph-api.client.js';
 import { enqueueWebhookEvent } from '../../infra/sqs/queue.client.js';
-import { logger } from '../../shared/utils/logger.js';
+import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
 import { TokenEncryptionService } from '../../shared/utils/token-encryption.js';
 
 export interface ParsedWebhookEvent {
@@ -40,7 +40,15 @@ function parseCommentValue(
   const text = stringValue(value.text);
   const instagramUserId = stringValue(value.recipient_id) ?? stringValue(entry.id);
 
-  if (!commentId || !text || !instagramUserId) return null;
+  if (!commentId || !text || !instagramUserId) {
+    logger.warn('webhook.parse.comment_incomplete', {
+      field,
+      hasCommentId: Boolean(commentId),
+      hasText: Boolean(text),
+      hasInstagramUserId: Boolean(instagramUserId),
+    });
+    return null;
+  }
 
   const from = isRecord(value.from) ? value.from : undefined;
   const media = isRecord(value.media) ? value.media : undefined;
@@ -65,7 +73,12 @@ function parseMessageValue(
   entry: Record<string, unknown>
 ): ParsedWebhookEvent | null {
   const message = isRecord(messaging.message) ? messaging.message : null;
-  if (!message || message.is_echo === true) return null;
+  if (!message) return null;
+
+  if (message.is_echo === true) {
+    logger.info('webhook.parse.message_echo_skipped', { entryId: stringValue(entry.id) });
+    return null;
+  }
 
   const commentId = stringValue(message.mid);
   if (!commentId) return null;
@@ -132,6 +145,11 @@ function parseEntry(entry: unknown): ParsedWebhookEvent[] {
 
 export function parseInstagramWebhookEvents(payload: unknown): ParsedWebhookEvent[] {
   if (!isRecord(payload) || payload.object !== 'instagram' || !Array.isArray(payload.entry)) {
+    logger.warn('webhook.parse.ignored_payload_shape', {
+      isRecord: isRecord(payload),
+      objectType: isRecord(payload) ? payload.object : null,
+      hasEntries: isRecord(payload) && Array.isArray(payload.entry),
+    });
     return [];
   }
   return payload.entry.flatMap((entry) => parseEntry(entry));
@@ -150,53 +168,92 @@ export class WebhookService {
     if (secrets.length === 0) {
       const isProd = process.env.NODE_ENV === 'production' || process.env.STAGE === 'prod';
       if (isProd) {
-        logger.error('No Meta webhook app secret configured in production');
+        logger.error('webhook.signature.no_secret_configured');
         return false;
       }
-      logger.warn('No Meta webhook app secret configured; bypassing signature verification in non-prod');
+      logger.warn('webhook.signature.bypassed_non_prod');
       return true;
     }
 
     if (!signatureHeader || !signatureHeader.startsWith(SIGNATURE_PREFIX)) {
+      logger.warn('webhook.signature.missing_or_bad_prefix', {
+        hasHeader: Boolean(signatureHeader),
+      });
       return false;
     }
 
     const providedHex = signatureHeader.slice(SIGNATURE_PREFIX.length);
     if (!/^[a-f\d]{64}$/i.test(providedHex)) {
+      logger.warn('webhook.signature.invalid_hex_format');
       return false;
     }
 
     const provided = Buffer.from(providedHex, 'hex');
     const rawBuffer = Buffer.from(rawBody, 'utf8');
 
-    return secrets.some((secret) => {
+    const matched = secrets.some((secret) => {
       const expected = createHmac('sha256', secret).update(rawBuffer).digest();
       return provided.length === expected.length && timingSafeEqual(provided, expected);
     });
+
+    if (!matched) {
+      logger.warn('webhook.signature.hmac_mismatch', { configuredSecretCount: secrets.length });
+    }
+
+    return matched;
   }
 
-  private static async resolveInstagramAccount(event: ParsedWebhookEvent) {
+  private static async resolveInstagramAccount(event: ParsedWebhookEvent, providerEventId: string) {
     const db = getDb();
     const directAccount = await db.query.instagramAccounts.findFirst({
       where: (fields, { eq }) => eq(fields.instagramUserId, event.instagramUserId),
     });
 
-    if (directAccount || !event.mediaId) {
-      return directAccount ?? null;
+    if (directAccount) {
+      logger.info('webhook.account.resolved', {
+        providerEventId,
+        strategy: 'direct',
+        instagramAccountId: directAccount.id,
+        organizationId: directAccount.organizationId,
+      });
+      return directAccount;
+    }
+
+    if (!event.mediaId) {
+      logger.warn('webhook.account.not_found_no_media_fallback', {
+        providerEventId,
+        instagramUserId: event.instagramUserId,
+      });
+      return null;
     }
 
     const encryptionKey = process.env.ENCRYPTION_KEY;
-    if (!encryptionKey) return null;
+    if (!encryptionKey) {
+      logger.error('webhook.account.missing_encryption_key_for_fallback', { providerEventId });
+      return null;
+    }
 
     const encryption = new TokenEncryptionService(encryptionKey);
     const metaClient = new MetaInstagramClient(process.env.META_GRAPH_API_VERSION || 'v25.0');
     const candidates = await db.query.instagramAccounts.findMany();
+
+    logger.info('webhook.account.fallback_lookup_started', {
+      providerEventId,
+      mediaId: event.mediaId,
+      candidateCount: candidates.length,
+    });
 
     for (const candidate of candidates) {
       try {
         const accessToken = encryption.decrypt(candidate.encryptedAccessToken);
         const owner = await metaClient.getMediaOwner({ mediaId: event.mediaId, accessToken });
         if (owner?.id === candidate.instagramUserId) {
+          logger.info('webhook.account.resolved', {
+            providerEventId,
+            strategy: 'media_owner',
+            instagramAccountId: candidate.id,
+            organizationId: candidate.organizationId,
+          });
           return candidate;
         }
       } catch {
@@ -204,6 +261,11 @@ export class WebhookService {
       }
     }
 
+    logger.warn('webhook.account.not_found_after_fallback', {
+      providerEventId,
+      instagramUserId: event.instagramUserId,
+      mediaId: event.mediaId,
+    });
     return null;
   }
 
@@ -215,14 +277,25 @@ export class WebhookService {
     let duplicateEvents = 0;
     let queuedEvents = 0;
     let unknownAccounts = 0;
+    let failedEvents = 0;
 
-    logger.info('Parsed Instagram webhook events', { count: events.length });
+    logger.info('webhook.ingest.events_parsed', { count: events.length });
 
     for (const event of events) {
       const providerEventId = `instagram:${event.field}:${event.instagramUserId}:${event.commentId}`;
 
+      logger.info('webhook.event.processing_started', {
+        providerEventId,
+        field: event.field,
+        instagramUserId: event.instagramUserId,
+        commentId: event.commentId,
+        mediaId: event.mediaId,
+        mediaProductType: event.mediaProductType,
+        textLength: event.text.length,
+      });
+
       try {
-        const account = await this.resolveInstagramAccount(event);
+        const account = await this.resolveInstagramAccount(event, providerEventId);
 
         const [eventRecord] = await db
           .insert(schema.webhookEvents)
@@ -240,15 +313,20 @@ export class WebhookService {
 
         if (!eventRecord) {
           duplicateEvents += 1;
-          logger.info('Duplicate webhook event received, dropping', { providerEventId });
+          logger.info('webhook.event.duplicate_dropped', { providerEventId });
           continue;
         }
 
         storedEvents += 1;
+        logger.info('webhook.event.stored', {
+          webhookEventId: eventRecord.id,
+          providerEventId,
+        });
 
         if (!account) {
           unknownAccounts += 1;
-          logger.warn('Unknown Instagram account for webhook event', {
+          logger.warn('webhook.event.unknown_account', {
+            webhookEventId: eventRecord.id,
             providerEventId,
             instagramUserId: event.instagramUserId,
           });
@@ -275,15 +353,18 @@ export class WebhookService {
         );
 
         queuedEvents += 1;
-        logger.info('Webhook event ingested and enqueued', {
+        logger.info('webhook.event.queued_for_worker', {
           webhookEventId: eventRecord.id,
           providerEventId,
           instagramAccountId: account.id,
+          organizationId: account.organizationId,
         });
-      } catch (err: any) {
-        logger.error('Error ingesting webhook event', {
-          error: err.message,
+      } catch (err) {
+        failedEvents += 1;
+        logger.error('webhook.event.ingest_failed', {
           providerEventId,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+          errorMessage: sanitizeLogMessage(err),
         });
       }
     }
@@ -294,6 +375,7 @@ export class WebhookService {
       duplicateEvents,
       queuedEvents,
       unknownAccounts,
+      failedEvents,
     };
   }
 }
