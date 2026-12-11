@@ -24,6 +24,7 @@ const handlers = [
   { name: 'create-automation', entry: 'src/handlers/automations/create-automation.ts' },
   { name: 'update-automation', entry: 'src/handlers/automations/update-automation.ts' },
   { name: 'delete-automation', entry: 'src/handlers/automations/delete-automation.ts' },
+  { name: 'get-analytics', entry: 'src/handlers/analytics/get-analytics.ts' },
 ];
 
 async function createZip(sourceFile: string, outZipPath: string): Promise<void> {
