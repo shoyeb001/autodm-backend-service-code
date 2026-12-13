@@ -36,6 +36,27 @@ export interface InstagramMessageResponse {
   recipient_id?: string;
   message_id?: string;
 }
+
+export interface GatePromptButton {
+  type: 'web_url' | 'postback';
+  title: string;
+  url?: string;
+  payload?: string;
+}
+
+export interface SendGatePromptInput {
+  instagramUserId: string;
+  accessToken: string;
+  commentId?: string;
+  recipientId?: string;
+  message: string;
+  buttons: GatePromptButton[];
+}
+
+export interface FollowCheckResult {
+  known: boolean;
+  isFollowing: boolean;
+}
 export interface InstagramTokenResponse {
   accessToken: string;
   userId?: string;
@@ -456,6 +477,166 @@ export class MetaInstagramClient {
       durationMs: Date.now() - startedAt,
     });
     return { id: replyId };
+  }
+
+  async checkUserFollowsBusiness(input: {
+    igsid: string;
+    accessToken: string;
+  }): Promise<FollowCheckResult> {
+    const startedAt = Date.now();
+    const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}/${input.igsid}`);
+    url.searchParams.set('fields', 'id,is_user_follow_business');
+
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+      },
+    });
+
+    const rawText = await response.text();
+    let payload: any = {};
+    try {
+      payload = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      payload = {};
+    }
+
+    if (!response.ok || typeof payload?.is_user_follow_business !== 'boolean') {
+      logger.warn('meta.api.follow_check.unavailable', {
+        igsid: input.igsid,
+        httpStatus: response.status,
+        errorCode: payload?.error?.code ?? null,
+        errorMessage: sanitizeLogMessage(payload?.error?.message ?? 'Follow status unavailable'),
+        durationMs: Date.now() - startedAt,
+      });
+      return { known: false, isFollowing: false };
+    }
+
+    logger.info('meta.api.follow_check.succeeded', {
+      igsid: input.igsid,
+      isFollowing: payload.is_user_follow_business,
+      durationMs: Date.now() - startedAt,
+    });
+
+    return {
+      known: true,
+      isFollowing: payload.is_user_follow_business,
+    };
+  }
+
+  async sendGatePrompt(input: SendGatePromptInput): Promise<InstagramMessageResponse> {
+    const startedAt = Date.now();
+    const recipientMode = input.recipientId ? 'recipient_id' : 'comment_id';
+    const url = `https://graph.instagram.com/${this.graphApiVersion}/${input.instagramUserId}/messages`;
+
+    const cleanText = input.message.trim();
+    const title = cleanText.slice(0, 80) || 'Tap below to continue';
+    const subtitle = cleanText.length > 80 ? cleanText.slice(80, 160).trim() : undefined;
+
+    const buttons = input.buttons.slice(0, 3).map((btn) =>
+      btn.type === 'web_url'
+        ? {
+            type: 'web_url',
+            url: btn.url,
+            title: btn.title.trim().slice(0, 20),
+          }
+        : {
+            type: 'postback',
+            title: btn.title.trim().slice(0, 20),
+            payload: btn.payload,
+          }
+    );
+
+    const element: Record<string, unknown> = {
+      title,
+      buttons,
+      ...(subtitle ? { subtitle } : {}),
+    };
+
+    const recipient = input.recipientId
+      ? { id: input.recipientId }
+      : { comment_id: input.commentId };
+
+    logger.info('meta.api.send_gate_prompt.started', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      buttonCount: buttons.length,
+    });
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        recipient,
+        message: {
+          attachment: {
+            type: 'template',
+            payload: {
+              template_type: 'generic',
+              elements: [element],
+            },
+          },
+        },
+      }),
+    });
+
+    const rawText = await response.text();
+    let payload: any = {};
+    try {
+      payload = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      payload = {};
+    }
+
+    if (!response.ok || payload?.error || payload?.error_message) {
+      const numericCode = Number(payload?.error?.code ?? payload?.code);
+      const code = !Number.isNaN(numericCode) ? numericCode : response.status;
+      const safeMessage = sanitizeLogMessage(
+        payload?.error?.message ??
+          payload?.error_message ??
+          `Instagram gate prompt error (${response.status})`
+      );
+      const rateLimited =
+        response.status === 429 ||
+        (!Number.isNaN(numericCode) && META_RATE_LIMIT_CODES.has(numericCode));
+      const retryAfterHeader = response.headers.get('retry-after');
+      const parsedRetryAfter = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
+      const retryAfterSeconds =
+        !Number.isNaN(parsedRetryAfter) && parsedRetryAfter > 0
+          ? Math.min(900, parsedRetryAfter)
+          : undefined;
+      const retryable =
+        rateLimited || Boolean(payload?.error?.is_transient) || response.status >= 500;
+
+      logger.error('meta.api.send_gate_prompt.failed', {
+        instagramUserId: input.instagramUserId,
+        recipientMode,
+        httpStatus: response.status,
+        errorCode: code,
+        errorSubcode: payload?.error?.error_subcode ?? null,
+        errorMessage: safeMessage,
+        rateLimited,
+        retryable,
+        durationMs: Date.now() - startedAt,
+      });
+
+      throw new InstagramApiError(code, safeMessage, retryable, rateLimited, retryAfterSeconds);
+    }
+
+    const result = payload as InstagramMessageResponse;
+
+    logger.info('meta.api.send_gate_prompt.succeeded', {
+      instagramUserId: input.instagramUserId,
+      recipientMode,
+      messageId: result.message_id ?? null,
+      hasRecipientId: Boolean(result.recipient_id),
+      durationMs: Date.now() - startedAt,
+    });
+
+    return result;
   }
 
 }

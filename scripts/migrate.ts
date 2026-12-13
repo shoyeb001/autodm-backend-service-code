@@ -38,38 +38,46 @@ async function run() {
     const [info] = await sql`SELECT current_database(), current_user, version();`;
     console.log(`✅ Connected to database "${info.current_database}" as user "${info.current_user}"`);
 
-    const migrationFile = path.resolve('drizzle/0000_mixed_randall.sql');
-    if (!fs.existsSync(migrationFile)) {
-      throw new Error(`Migration file not found at: ${migrationFile}`);
+    const drizzleDir = path.resolve('drizzle');
+    const migrationFiles = fs
+      .readdirSync(drizzleDir)
+      .filter((file) => file.endsWith('.sql'))
+      .sort();
+
+    if (migrationFiles.length === 0) {
+      throw new Error(`No SQL migration files found in: ${drizzleDir}`);
     }
 
-    const content = fs.readFileSync(migrationFile, 'utf8');
-    const statements = content.split('--> statement-breakpoint');
+    for (const fileName of migrationFiles) {
+      const migrationFile = path.join(drizzleDir, fileName);
+      const content = fs.readFileSync(migrationFile, 'utf8');
+      const statements = content.split('--> statement-breakpoint');
 
-    console.log(`🚀 Applying ${statements.length} migration statements to Neon...\n`);
+      console.log(`🚀 Applying ${fileName} (${statements.length} statements)...`);
 
-    for (let i = 0; i < statements.length; i++) {
-      const stmt = statements[i].trim();
-      if (!stmt) continue;
+      for (let i = 0; i < statements.length; i++) {
+        const stmt = statements[i].trim();
+        if (!stmt) continue;
 
-      try {
-        await sql.unsafe(stmt);
-        console.log(`  ✓ [${i + 1}/${statements.length}] Applied statement`);
-      } catch (err: any) {
-        if (
-          err.message?.includes('already exists') ||
-          err.code === '42710' || // duplicate object
-          err.code === '42P07'    // table already exists
-        ) {
-          console.log(`  - [${i + 1}/${statements.length}] Skipped (already exists)`);
-        } else {
-          console.error(`  ✗ [${i + 1}/${statements.length}] Error:`, err.message);
-          throw err;
+        try {
+          await sql.unsafe(stmt);
+          console.log(`  ✓ [${i + 1}/${statements.length}] Applied statement`);
+        } catch (err: any) {
+          if (
+            err.message?.includes('already exists') ||
+            err.code === '42710' || // duplicate object
+            err.code === '42P07'    // table already exists
+          ) {
+            console.log(`  - [${i + 1}/${statements.length}] Skipped (already exists)`);
+          } else {
+            console.error(`  ✗ [${i + 1}/${statements.length}] Error:`, err.message);
+            throw err;
+          }
         }
       }
     }
 
-    console.log('\n🎉 ALL DATABASE SCHEMAS MIGRATED SUCCESSFULLY TO NEON DB!');
+    console.log('\n🎉 ALL DATABASE SCHEMAS MIGRATED SUCCESSFULLY!');
   } finally {
     await sql.end();
   }
