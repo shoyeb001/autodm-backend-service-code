@@ -25,6 +25,7 @@ const handlers = [
   { name: 'update-automation', entry: 'src/handlers/automations/update-automation.ts' },
   { name: 'delete-automation', entry: 'src/handlers/automations/delete-automation.ts' },
   { name: 'get-analytics', entry: 'src/handlers/analytics/get-analytics.ts' },
+  { name: 'refresh-instagram-tokens', entry: 'src/handlers/workers/refresh-instagram-tokens.ts' },
 ];
 
 async function createZip(sourceFile: string, outZipPath: string): Promise<void> {

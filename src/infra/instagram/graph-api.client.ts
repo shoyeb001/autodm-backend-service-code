@@ -271,6 +271,50 @@ export class MetaInstagramClient {
     });
   }
 
+  async refreshLongLivedToken(accessToken: string): Promise<InstagramTokenResponse> {
+    const startedAt = Date.now();
+    const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}/refresh_access_token`);
+    url.searchParams.set('grant_type', 'ig_refresh_token');
+    url.searchParams.set('access_token', accessToken);
+
+    const response = await fetch(url);
+    const rawText = await response.text();
+    let data: any = {};
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      data = {};
+    }
+
+    if (!response.ok || !data.access_token) {
+      const numericCode = Number(data?.error?.code ?? data?.code);
+      const code = !Number.isNaN(numericCode) ? numericCode : response.status;
+      const safeMessage = sanitizeLogMessage(
+        data?.error?.message ?? data?.error_message ?? `Long-lived token refresh failed (${response.status})`
+      );
+      const rateLimited =
+        response.status === 429 ||
+        (!Number.isNaN(numericCode) && META_RATE_LIMIT_CODES.has(numericCode));
+      const retryable = rateLimited || Boolean(data?.error?.is_transient) || response.status >= 500;
+
+      logger.warn('meta.api.refresh_token.failed', {
+        httpStatus: response.status,
+        errorCode: code,
+        rateLimited,
+        retryable,
+        errorMessage: safeMessage,
+        durationMs: Date.now() - startedAt,
+      });
+
+      throw new InstagramApiError(code, safeMessage, retryable, rateLimited);
+    }
+
+    return {
+      accessToken: String(data.access_token),
+      expiresIn: typeof data.expires_in === 'number' ? data.expires_in : undefined,
+    };
+  }
+
   async sendPrivateReply(input: SendPrivateReplyInput): Promise<InstagramMessageResponse> {
     const startedAt = Date.now();
     const recipientMode = input.recipientId ? 'recipient_id' : 'comment_id';
