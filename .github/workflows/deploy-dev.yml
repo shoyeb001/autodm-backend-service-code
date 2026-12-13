@@ -90,19 +90,18 @@ jobs:
             "autodm-${{ env.STAGE }}-meta-webhook-verify"
             "autodm-${{ env.STAGE }}-meta-ingest"
             "autodm-${{ env.STAGE }}-process-comment"
-            "autodm-${{ env.STAGE }}-list-automations"
-            "autodm-${{ env.STAGE }}-create-automation"
-            "autodm-${{ env.STAGE }}-delete-automation"
             "autodm-${{ env.STAGE }}-oauth-start"
             "autodm-${{ env.STAGE }}-oauth-callback"
             "autodm-${{ env.STAGE }}-list-ig-accounts"
             "autodm-${{ env.STAGE }}-disconnect-ig-account"
-            "autodm-${{ env.STAGE }}-list-ig-media"
-            "autodm-${{ env.STAGE }}-list-ig-stories"
+            "autodm-${{ env.STAGE }}-list-instagram-media"
+            "autodm-${{ env.STAGE }}-list-instagram-stories"
             "autodm-${{ env.STAGE }}-list-automations"
             "autodm-${{ env.STAGE }}-create-automation"
             "autodm-${{ env.STAGE }}-update-automation"
             "autodm-${{ env.STAGE }}-delete-automation"
+            "autodm-${{ env.STAGE }}-get-analytics"
+            "autodm-${{ env.STAGE }}-refresh-instagram-tokens"
           )
 
           MAPPING=(
@@ -110,9 +109,6 @@ jobs:
             "meta-verify"
             "meta-ingest"
             "process-comment"
-            "list-automations"
-            "create-automation"
-            "delete-automation"
             "oauth-start"
             "oauth-callback"
             "list-ig-accounts"
@@ -123,6 +119,8 @@ jobs:
             "create-automation"
             "update-automation"
             "delete-automation"
+            "get-analytics"
+            "refresh-instagram-tokens"
           )
 
           for i in "${!FUNCTIONS[@]}"; do
