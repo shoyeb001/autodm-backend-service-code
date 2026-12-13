@@ -5,10 +5,12 @@ import {
   MetaInstagramClient,
   type DmButton,
   type DmCarouselCard,
+  type GatePromptButton,
 } from '../../infra/instagram/graph-api.client.js';
 import { enqueueWebhookEvent } from '../../infra/sqs/queue.client.js';
 import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
 import { TokenEncryptionService } from '../../shared/utils/token-encryption.js';
+import { FOLLOW_GATE_PAYLOAD_PREFIX } from '../webhooks/webhook.service.js';
 
 interface StoredTrigger {
   type: 'COMMENT_CONTAINS' | 'COMMENT_EXACT' | 'ALL_COMMENTS' | 'STORY_INTERACTION';
@@ -20,6 +22,15 @@ interface StoredTrigger {
   mediaProductType?: 'FEED' | 'REELS' | 'STORY';
   storyReplies?: boolean;
   storyReplyMode?: 'KEYWORDS' | 'ALL_REPLIES';
+}
+
+interface StoredFollowGate {
+  enabled?: boolean;
+  requireFollow?: boolean;
+  message?: string;
+  profileButtonLabel?: string;
+  confirmButtonLabel?: string;
+  notFollowingMessage?: string;
 }
 
 interface StoredAction {
@@ -34,6 +45,7 @@ interface StoredAction {
   delaySeconds?: number;
   replyToComment?: boolean;
   commentReplies?: string[];
+  followGate?: StoredFollowGate;
 }
 
 interface CommentEventInput {
@@ -70,9 +82,20 @@ interface SendDmMessage {
   action: StoredAction;
 }
 
-export type WorkerQueueMessage = ProcessCommentMessage | SendDmMessage;
+interface VerifyFollowGateMessage {
+  type: 'VERIFY_FOLLOW_GATE';
+  webhookEventId: string;
+  instagramAccountId: string;
+  organizationId: string;
+  gateSessionId: string;
+  senderIgsid?: string | null;
+}
+
+export type WorkerQueueMessage = ProcessCommentMessage | SendDmMessage | VerifyFollowGateMessage;
 
 const MAX_DM_ATTEMPTS = 5;
+const MAX_FOLLOW_CHECK_RETRIES = 5;
+const GATE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_PUBLIC_COMMENT_REPLY = 'Sent you a DM! Check your requests 📩';
 
 function computeRateLimitBackoffSeconds(attemptCount: number, retryAfterSeconds?: number): number {
@@ -95,6 +118,40 @@ function pickPublicCommentReply(action: StoredAction): string {
   }
 
   return candidates[Math.floor(Math.random() * candidates.length)]!;
+}
+
+function buildGateButtons(input: {
+  gateSessionId: string;
+  username: string;
+  followGate?: StoredFollowGate;
+}): GatePromptButton[] {
+  const requireFollow = input.followGate?.requireFollow ?? true;
+  const confirmTitle = (
+    input.followGate?.confirmButtonLabel || (requireFollow ? "I'm following ✅" : 'Send me the link')
+  )
+    .trim()
+    .slice(0, 20);
+
+  const buttons: GatePromptButton[] = [];
+
+  if (requireFollow && input.username) {
+    const profileTitle = (input.followGate?.profileButtonLabel || 'Visit Profile')
+      .trim()
+      .slice(0, 20);
+    buttons.push({
+      type: 'web_url',
+      url: `https://instagram.com/${input.username}`,
+      title: profileTitle,
+    });
+  }
+
+  buttons.push({
+    type: 'postback',
+    title: confirmTitle,
+    payload: `${FOLLOW_GATE_PAYLOAD_PREFIX}${input.gateSessionId}`,
+  });
+
+  return buttons;
 }
 
 function normalizeText(value: string): string {
@@ -183,6 +240,16 @@ export class DmSenderService {
   }
 
   static async handleQueueMessage(message: WorkerQueueMessage): Promise<void> {
+    if (message.type === 'VERIFY_FOLLOW_GATE') {
+      logger.info('worker.message.route_follow_gate', {
+        webhookEventId: message.webhookEventId,
+        gateSessionId: message.gateSessionId,
+        instagramAccountId: message.instagramAccountId,
+      });
+      await this.verifyAndUnlockFollowGate(message);
+      return;
+    }
+
     if (message.type === 'SEND_INSTAGRAM_DM') {
       logger.info('worker.message.route_dm_dispatch', {
         webhookEventId: message.webhookEventId,
@@ -217,7 +284,6 @@ export class DmSenderService {
 
     const db = getDb();
 
-    // Infinite-loop guard: skip child replies posted by our own connected account
     if (event.field === 'comments' && event.parentId) {
       const ownAccount = await db.query.instagramAccounts.findFirst({
         where: and(
@@ -313,6 +379,7 @@ export class DmSenderService {
         executionId: executionState.executionId,
         dmType: action.dmType || 'MESSAGE',
         replyToComment: Boolean(action.replyToComment),
+        followGateEnabled: Boolean(action.followGate?.enabled),
       });
 
       const isLiveComment = event.field === 'live_comments';
@@ -447,6 +514,41 @@ export class DmSenderService {
     };
   }
 
+  private static async sendCommentPublicReplyIfConfigured(input: {
+    job: SendDmMessage;
+    accessToken: string;
+    instagramClient: MetaInstagramClient;
+  }): Promise<void> {
+    const isStandardComment = !input.job.eventField || input.job.eventField === 'comments';
+    if (!input.job.action.replyToComment || !isStandardComment || input.job.recipientId) {
+      return;
+    }
+
+    try {
+      const replyText = pickPublicCommentReply(input.job.action);
+      const result = await input.instagramClient.replyToComment({
+        commentId: input.job.commentId,
+        message: replyText,
+        accessToken: input.accessToken,
+      });
+
+      logger.info('worker.comment_reply.succeeded', {
+        webhookEventId: input.job.webhookEventId,
+        automationId: input.job.automationId,
+        commentId: input.job.commentId,
+        replyId: result.id,
+      });
+    } catch (replyErr) {
+      logger.warn('worker.comment_reply.failed', {
+        webhookEventId: input.job.webhookEventId,
+        automationId: input.job.automationId,
+        commentId: input.job.commentId,
+        errorCode: replyErr instanceof InstagramApiError ? String(replyErr.code) : 'UNKNOWN_ERROR',
+        errorMessage: sanitizeLogMessage(replyErr),
+      });
+    }
+  }
+
   private static async executeDmDispatch(job: SendDmMessage): Promise<void> {
     const startedAt = Date.now();
     const db = getDb();
@@ -494,6 +596,7 @@ export class DmSenderService {
       attemptCount,
       dmType: job.action.dmType || 'MESSAGE',
       recipientMode: job.recipientId ? 'recipient_id' : 'comment_id',
+      followGateEnabled: Boolean(job.action.followGate?.enabled),
     });
 
     try {
@@ -510,6 +613,94 @@ export class DmSenderService {
 
       const { encryption, instagramClient } = this.getClients();
       const accessToken = encryption.decrypt(igAccount.encryptedAccessToken);
+
+      const gateConfig = job.action.followGate;
+      let shouldSendGate = Boolean(gateConfig?.enabled);
+
+      // Story replies / DM triggers already have an IGSID with messaging consent:
+      // skip the gate immediately if the user is already following.
+      if (shouldSendGate && gateConfig?.requireFollow !== false && job.recipientId) {
+        const followCheck = await instagramClient.checkUserFollowsBusiness({
+          igsid: job.recipientId,
+          accessToken,
+        });
+        if (followCheck.known && followCheck.isFollowing) {
+          shouldSendGate = false;
+          logger.info('worker.follow_gate.bypassed_existing_follower', {
+            webhookEventId: job.webhookEventId,
+            automationId: job.automationId,
+            executionId: execution?.id ?? null,
+          });
+        }
+      }
+
+      if (shouldSendGate && execution) {
+        const expiresAt = new Date(Date.now() + GATE_SESSION_TTL_MS);
+
+        const [gateSession] = await db
+          .insert(schema.dmGateSessions)
+          .values({
+            organizationId: job.organizationId,
+            instagramAccountId: job.instagramAccountId,
+            automationId: job.automationId,
+            executionId: execution.id,
+            recipientIgsid: job.recipientId ?? null,
+            status: 'AWAITING_ACTION',
+            checkAttempts: 0,
+            expiresAt,
+          })
+          .onConflictDoUpdate({
+            target: schema.dmGateSessions.executionId,
+            set: {
+              expiresAt,
+            },
+          })
+          .returning();
+
+        const requireFollow = gateConfig?.requireFollow ?? true;
+        const promptText =
+          gateConfig?.message?.trim() ||
+          (requireFollow
+            ? `Hey! Follow @${igAccount.username} first, then tap below to get your link 👇`
+            : 'Hey! Thanks for commenting 👋 Tap below and I will send your link right over!');
+
+        const gateReply = await instagramClient.sendGatePrompt({
+          instagramUserId: igAccount.instagramUserId,
+          accessToken,
+          ...(job.recipientId ? { recipientId: job.recipientId } : { commentId: job.commentId }),
+          message: promptText,
+          buttons: buildGateButtons({
+            gateSessionId: gateSession!.id,
+            username: igAccount.username,
+            followGate: gateConfig,
+          }),
+        });
+
+        if (gateReply.recipient_id && !gateSession!.recipientIgsid) {
+          await db
+            .update(schema.dmGateSessions)
+            .set({ recipientIgsid: gateReply.recipient_id })
+            .where(eq(schema.dmGateSessions.id, gateSession!.id));
+        }
+
+        // Keep execution PENDING until the user completes the gate and receives the main DM
+        await db
+          .update(schema.automationExecutions)
+          .set({ status: 'PENDING', errorCode: null, errorMessage: null })
+          .where(eq(schema.automationExecutions.id, execution.id));
+
+        logger.info('worker.follow_gate.opening_dm_sent', {
+          webhookEventId: job.webhookEventId,
+          automationId: job.automationId,
+          executionId: execution.id,
+          gateSessionId: gateSession!.id,
+          requireFollow,
+          durationMs: Date.now() - startedAt,
+        });
+
+        await this.sendCommentPublicReplyIfConfigured({ job, accessToken, instagramClient });
+        return;
+      }
 
       const reply = await instagramClient.sendPrivateReply({
         instagramUserId: igAccount.instagramUserId,
@@ -547,34 +738,7 @@ export class DmSenderService {
         durationMs: Date.now() - startedAt,
       });
 
-      // Public comment auto-reply runs after DM succeeds (standard feed/reel comments only)
-      const isStandardComment = !job.eventField || job.eventField === 'comments';
-      if (job.action.replyToComment && isStandardComment && !job.recipientId) {
-        try {
-          const replyText = pickPublicCommentReply(job.action);
-          const commentReplyResult = await instagramClient.replyToComment({
-            commentId: job.commentId,
-            message: replyText,
-            accessToken,
-          });
-
-          logger.info('worker.comment_reply.succeeded', {
-            webhookEventId: job.webhookEventId,
-            automationId: job.automationId,
-            commentId: job.commentId,
-            replyId: commentReplyResult.id,
-          });
-        } catch (replyErr) {
-          // Do not throw: DM already delivered, so retrying would send a duplicate DM
-          logger.warn('worker.comment_reply.failed', {
-            webhookEventId: job.webhookEventId,
-            automationId: job.automationId,
-            commentId: job.commentId,
-            errorCode: replyErr instanceof InstagramApiError ? String(replyErr.code) : 'UNKNOWN_ERROR',
-            errorMessage: sanitizeLogMessage(replyErr),
-          });
-        }
-      }
+      await this.sendCommentPublicReplyIfConfigured({ job, accessToken, instagramClient });
     } catch (err: any) {
       const isApiError = err instanceof InstagramApiError;
       const retryable = isApiError ? err.retryable : false;
@@ -644,6 +808,195 @@ export class DmSenderService {
       }
 
       if (willRetryViaSqs) {
+        throw err;
+      }
+    }
+  }
+
+  private static async verifyAndUnlockFollowGate(job: VerifyFollowGateMessage): Promise<void> {
+    const startedAt = Date.now();
+    const db = getDb();
+
+    const gateSession = await db.query.dmGateSessions.findFirst({
+      where: and(
+        eq(schema.dmGateSessions.id, job.gateSessionId),
+        eq(schema.dmGateSessions.instagramAccountId, job.instagramAccountId),
+        eq(schema.dmGateSessions.organizationId, job.organizationId)
+      ),
+    });
+
+    if (!gateSession) {
+      logger.warn('worker.follow_gate.session_not_found', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: job.gateSessionId,
+      });
+      return;
+    }
+
+    if (gateSession.status === 'UNLOCKED') {
+      logger.info('worker.follow_gate.already_unlocked', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+      });
+      return;
+    }
+
+    if (gateSession.expiresAt <= new Date()) {
+      await db
+        .update(schema.dmGateSessions)
+        .set({ status: 'EXPIRED' })
+        .where(eq(schema.dmGateSessions.id, gateSession.id));
+      logger.warn('worker.follow_gate.session_expired', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+      });
+      return;
+    }
+
+    const automation = await db.query.automations.findFirst({
+      where: eq(schema.automations.id, gateSession.automationId),
+    });
+
+    const igAccount = await db.query.instagramAccounts.findFirst({
+      where: eq(schema.instagramAccounts.id, gateSession.instagramAccountId),
+    });
+
+    if (!automation || !igAccount) {
+      logger.warn('worker.follow_gate.missing_automation_or_account', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+      });
+      return;
+    }
+
+    const senderIgsid = job.senderIgsid || gateSession.recipientIgsid;
+    if (!senderIgsid) {
+      logger.warn('worker.follow_gate.missing_sender_igsid', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+      });
+      return;
+    }
+
+    const action = automation.action as StoredAction;
+    const gateConfig = action.followGate;
+    const requireFollow = gateConfig?.requireFollow ?? true;
+    const { encryption, instagramClient } = this.getClients();
+    const accessToken = encryption.decrypt(igAccount.encryptedAccessToken);
+
+    try {
+      if (requireFollow) {
+        const followCheck = await instagramClient.checkUserFollowsBusiness({
+          igsid: senderIgsid,
+          accessToken,
+        });
+
+        if (followCheck.known && !followCheck.isFollowing) {
+          const nextAttempts = gateSession.checkAttempts + 1;
+          await db
+            .update(schema.dmGateSessions)
+            .set({ checkAttempts: nextAttempts, recipientIgsid: senderIgsid })
+            .where(eq(schema.dmGateSessions.id, gateSession.id));
+
+          if (nextAttempts > MAX_FOLLOW_CHECK_RETRIES) {
+            logger.warn('worker.follow_gate.max_retries_reached', {
+              webhookEventId: job.webhookEventId,
+              gateSessionId: gateSession.id,
+              attempts: nextAttempts,
+            });
+            return;
+          }
+
+          const retryPrompt =
+            gateConfig?.notFollowingMessage?.trim() ||
+            `Looks like you aren't following @${igAccount.username} yet! Tap Visit Profile to follow, then tap below 👇`;
+
+          await instagramClient.sendGatePrompt({
+            instagramUserId: igAccount.instagramUserId,
+            accessToken,
+            recipientId: senderIgsid,
+            message: retryPrompt,
+            buttons: buildGateButtons({
+              gateSessionId: gateSession.id,
+              username: igAccount.username,
+              followGate: gateConfig,
+            }),
+          });
+
+          logger.info('worker.follow_gate.not_following_reprompt_sent', {
+            webhookEventId: job.webhookEventId,
+            gateSessionId: gateSession.id,
+            attempts: nextAttempts,
+            durationMs: Date.now() - startedAt,
+          });
+          return;
+        }
+      }
+
+      const reply = await instagramClient.sendPrivateReply({
+        instagramUserId: igAccount.instagramUserId,
+        accessToken,
+        commentId: senderIgsid,
+        recipientId: senderIgsid,
+        message: action.message,
+        ...(action.dmType ? { dmType: action.dmType } : {}),
+        ...(action.headline ? { headline: action.headline } : {}),
+        ...(action.description ? { description: action.description } : {}),
+        ...(action.buttons ? { buttons: action.buttons } : {}),
+        ...(action.imageUrl ? { imageUrl: action.imageUrl } : {}),
+        ...(action.cards ? { cards: action.cards } : {}),
+      });
+
+      await db
+        .update(schema.dmGateSessions)
+        .set({ status: 'UNLOCKED', recipientIgsid: senderIgsid })
+        .where(eq(schema.dmGateSessions.id, gateSession.id));
+
+      await db
+        .update(schema.automationExecutions)
+        .set({
+          status: 'SUCCESS',
+          completedAt: new Date(),
+          errorCode: null,
+          errorMessage: null,
+        })
+        .where(eq(schema.automationExecutions.id, gateSession.executionId));
+
+      logger.info('worker.follow_gate.unlocked_and_delivered', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+        automationId: automation.id,
+        executionId: gateSession.executionId,
+        messageId: reply.message_id ?? null,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err: any) {
+      const isApiError = err instanceof InstagramApiError;
+      const retryable = isApiError ? err.retryable : false;
+      const errorCode = isApiError ? String(err.code) : err?.name || 'UNKNOWN_ERROR';
+      const errorMessage = sanitizeLogMessage(err);
+
+      logger.error('worker.follow_gate.unlock_failed', {
+        webhookEventId: job.webhookEventId,
+        gateSessionId: gateSession.id,
+        automationId: automation.id,
+        retryable,
+        errorCode,
+        errorMessage,
+        durationMs: Date.now() - startedAt,
+      });
+
+      await db
+        .update(schema.automationExecutions)
+        .set({
+          status: retryable ? 'RETRYING' : 'FAILED',
+          completedAt: retryable ? null : new Date(),
+          errorCode,
+          errorMessage,
+        })
+        .where(eq(schema.automationExecutions.id, gateSession.executionId));
+
+      if (retryable) {
         throw err;
       }
     }

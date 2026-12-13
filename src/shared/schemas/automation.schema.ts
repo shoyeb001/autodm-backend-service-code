@@ -15,6 +15,15 @@ const cardSchema = z.object({
   buttonUrl: z.string().trim().url('Button URL must be valid').max(2048),
 });
 
+const followGateSchema = z.object({
+  enabled: z.boolean().default(false),
+  requireFollow: z.boolean().default(true),
+  message: z.string().trim().min(1).max(1000).optional(),
+  profileButtonLabel: z.string().trim().min(1).max(20).optional(),
+  confirmButtonLabel: z.string().trim().min(1).max(20).optional(),
+  notFollowingMessage: z.string().trim().min(1).max(1000).optional(),
+});
+
 export const createAutomationSchema = z.object({
   organizationId: z.string().uuid('Invalid Organization ID').optional(),
   instagramAccountId: z.string().uuid('Invalid Instagram Account ID'),
@@ -46,6 +55,7 @@ export const createAutomationSchema = z.object({
       .array(z.string().trim().min(1, 'Comment reply cannot be empty').max(300))
       .max(10)
       .optional(),
+    followGate: followGateSchema.optional(),
   }),
 });
 

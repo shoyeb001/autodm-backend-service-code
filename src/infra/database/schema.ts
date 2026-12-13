@@ -23,6 +23,12 @@ export const executionStatusEnum = pgEnum('execution_status', [
   'SKIPPED',
 ]);
 
+export const dmGateStatusEnum = pgEnum('dm_gate_status', [
+  'AWAITING_ACTION',
+  'UNLOCKED',
+  'EXPIRED',
+]);
+
 // 1. Users
 export const users = pgTable(
   'users',
@@ -224,5 +230,34 @@ export const automationExecutions = pgTable(
   (table) => [
     uniqueIndex('automation_executions_automation_source_idx').on(table.automationId, table.sourceEventId),
     index('automation_executions_organization_id_idx').on(table.organizationId),
+  ]
+);
+
+// 8. DM Gate Sessions (Opening DM & Follow-Before-DM Gate state)
+export const dmGateSessions = pgTable(
+  'dm_gate_sessions',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    organizationId: uuid('organization_id')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    instagramAccountId: uuid('instagram_account_id')
+      .notNull()
+      .references(() => instagramAccounts.id, { onDelete: 'cascade' }),
+    automationId: uuid('automation_id')
+      .notNull()
+      .references(() => automations.id, { onDelete: 'cascade' }),
+    executionId: uuid('execution_id')
+      .notNull()
+      .references(() => automationExecutions.id, { onDelete: 'cascade' }),
+    recipientIgsid: text('recipient_igsid'),
+    status: dmGateStatusEnum('status').notNull().default('AWAITING_ACTION'),
+    checkAttempts: integer('check_attempts').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('dm_gate_sessions_execution_id_idx').on(table.executionId),
+    index('dm_gate_sessions_recipient_igsid_idx').on(table.instagramAccountId, table.recipientIgsid),
   ]
 );

@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { desc, eq } from 'drizzle-orm';
 import { getDb, schema } from '../../infra/database/client.js';
 import { MetaInstagramClient } from '../../infra/instagram/graph-api.client.js';
 import { enqueueWebhookEvent } from '../../infra/sqs/queue.client.js';
@@ -6,10 +7,11 @@ import { logger, sanitizeLogMessage } from '../../shared/utils/logger.js';
 import { TokenEncryptionService } from '../../shared/utils/token-encryption.js';
 
 export interface ParsedWebhookEvent {
-  field: 'comments' | 'live_comments' | 'messages';
+  field: 'comments' | 'live_comments' | 'messages' | 'postbacks';
   instagramUserId: string;
-  commentId: string; // For messages, this is message.mid
+  commentId: string; // For messages/postbacks, this is mid
   parentId: string | null;
+  postbackPayload: string | null;
   text: string;
   commenterId: string | null;
   commenterUsername: string | null;
@@ -20,6 +22,7 @@ export interface ParsedWebhookEvent {
 }
 
 const SIGNATURE_PREFIX = 'sha256=';
+export const FOLLOW_GATE_PAYLOAD_PREFIX = 'AUTODM_GATE:';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -59,7 +62,8 @@ function parseCommentValue(
     field,
     instagramUserId,
     commentId,
-    parentId: stringValue(value.parentId),
+    parentId: stringValue(value.parent_id),
+    postbackPayload: null,
     text,
     commenterId: stringValue(value.sender_id) ?? stringValue(from?.id),
     commenterUsername: stringValue(from?.username),
@@ -74,6 +78,42 @@ function parseMessageValue(
   messaging: Record<string, unknown>,
   entry: Record<string, unknown>
 ): ParsedWebhookEvent | null {
+  const recipient = isRecord(messaging.recipient) ? messaging.recipient : null;
+  const instagramUserId = stringValue(recipient?.id) ?? stringValue(entry.id);
+  if (!instagramUserId) return null;
+
+  const sender = isRecord(messaging.sender) ? messaging.sender : null;
+  const commenterId = stringValue(sender?.id);
+  const timestamp = typeof messaging.timestamp === 'number' ? new Date(messaging.timestamp) : null;
+  const occurredAt = timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : null;
+
+  // 1) Handle messaging_postbacks button clicks (e.g. "I'm following")
+  const postback = isRecord(messaging.postback) ? messaging.postback : null;
+  if (postback) {
+    const postbackPayload = stringValue(postback.payload);
+    if (!postbackPayload) return null;
+
+    const mid =
+      stringValue(postback.mid) ??
+      `postback:${commenterId ?? 'unknown'}:${typeof messaging.timestamp === 'number' ? messaging.timestamp : Date.now()}`;
+
+    return {
+      field: 'postbacks',
+      instagramUserId,
+      commentId: mid,
+      parentId: null,
+      postbackPayload,
+      text: stringValue(postback.title) ?? '',
+      commenterId,
+      commenterUsername: null,
+      mediaId: null,
+      mediaProductType: null,
+      occurredAt,
+      rawValue: messaging,
+    };
+  }
+
+  // 2) Handle standard messages / story replies / quick replies
   const message = isRecord(messaging.message) ? messaging.message : null;
   if (!message) return null;
 
@@ -85,34 +125,45 @@ function parseMessageValue(
   const commentId = stringValue(message.mid);
   if (!commentId) return null;
 
-  const recipient = isRecord(messaging.recipient) ? messaging.recipient : null;
-  const instagramUserId = stringValue(recipient?.id) ?? stringValue(entry.id);
-  if (!instagramUserId) return null;
-
-  const sender = isRecord(messaging.sender) ? messaging.sender : null;
-  const commenterId = stringValue(sender?.id);
+  const quickReplyPayload = isRecord(message.quick_reply)
+    ? stringValue(message.quick_reply.payload)
+    : null;
 
   let mediaId: string | null = null;
+  let isStoryInteraction = false;
+
   if (isRecord(message.reply_to) && isRecord(message.reply_to.story)) {
     mediaId = stringValue(message.reply_to.story.id);
+    isStoryInteraction = true;
   } else if (isRecord(message.story_mention)) {
     mediaId = stringValue(message.story_mention.id);
+    isStoryInteraction = true;
+  } else if (Array.isArray(message.attachments)) {
+    for (const att of message.attachments) {
+      if (!isRecord(att)) continue;
+      if (att.type === 'story_mention') {
+        isStoryInteraction = true;
+        if (isRecord(att.payload)) {
+          mediaId = stringValue(att.payload.story_id) ?? stringValue(att.payload.id) ?? mediaId;
+        }
+      }
+    }
   }
 
   const text = stringValue(message.text) ?? '';
-  const timestamp = typeof messaging.timestamp === 'number' ? new Date(messaging.timestamp) : null;
 
   return {
-    field: 'messages',
+    field: quickReplyPayload?.startsWith(FOLLOW_GATE_PAYLOAD_PREFIX) ? 'postbacks' : 'messages',
     instagramUserId,
     commentId,
     parentId: null,
+    postbackPayload: quickReplyPayload,
     text,
     commenterId,
     commenterUsername: null,
     mediaId,
-    mediaProductType: mediaId ? 'STORY' : null,
-    occurredAt: timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : null,
+    mediaProductType: isStoryInteraction || mediaId ? 'STORY' : null,
+    occurredAt,
     rawValue: messaging,
   };
 }
@@ -206,58 +257,114 @@ export class WebhookService {
     return matched;
   }
 
-  private static async resolveInstagramAccount(event: ParsedWebhookEvent, providerEventId: string) {
+  private static extractGateSessionId(event: ParsedWebhookEvent): string | null {
+    if (!event.postbackPayload?.startsWith(FOLLOW_GATE_PAYLOAD_PREFIX)) return null;
+    const id = event.postbackPayload.slice(FOLLOW_GATE_PAYLOAD_PREFIX.length).trim();
+    return id.length > 0 ? id : null;
+  }
+
+  private static async resolveInstagramAccounts(event: ParsedWebhookEvent, providerEventId: string) {
     const db = getDb();
-    const directAccount = await db.query.instagramAccounts.findFirst({
-      where: (fields, { eq }) => eq(fields.instagramUserId, event.instagramUserId),
+
+    // Direct lookup via dm_gate_sessions for postback callbacks (1-query exact resolution)
+    const gateSessionId = this.extractGateSessionId(event);
+    if (gateSessionId) {
+      const gateSession = await db.query.dmGateSessions.findFirst({
+        where: eq(schema.dmGateSessions.id, gateSessionId),
+      });
+      if (gateSession) {
+        const account = await db.query.instagramAccounts.findFirst({
+          where: eq(schema.instagramAccounts.id, gateSession.instagramAccountId),
+        });
+        if (account) {
+          logger.info('webhook.account.resolved', {
+            providerEventId,
+            strategy: 'gate_session',
+            matchedCount: 1,
+            accountIds: [account.id],
+          });
+          return [account];
+        }
+      }
+    }
+
+    const directAccounts = await db.query.instagramAccounts.findMany({
+      where: (fields, { eq: eqField }) => eqField(fields.instagramUserId, event.instagramUserId),
+      orderBy: (fields) => [desc(fields.createdAt)],
     });
 
-    if (directAccount) {
+    if (directAccounts.length > 0) {
       logger.info('webhook.account.resolved', {
         providerEventId,
         strategy: 'direct',
-        instagramAccountId: directAccount.id,
-        organizationId: directAccount.organizationId,
+        matchedCount: directAccounts.length,
+        accountIds: directAccounts.map((a) => a.id),
       });
-      return directAccount;
+      return directAccounts;
     }
 
     if (!event.mediaId) {
       logger.warn('webhook.account.not_found_no_media_fallback', {
         providerEventId,
         instagramUserId: event.instagramUserId,
+        field: event.field,
       });
-      return null;
+      return [];
     }
 
     const encryptionKey = process.env.ENCRYPTION_KEY;
     if (!encryptionKey) {
       logger.error('webhook.account.missing_encryption_key_for_fallback', { providerEventId });
-      return null;
+      return [];
     }
 
     const encryption = new TokenEncryptionService(encryptionKey);
     const metaClient = new MetaInstagramClient(process.env.META_GRAPH_API_VERSION || 'v25.0');
-    const candidates = await db.query.instagramAccounts.findMany();
+    const candidates = await db.query.instagramAccounts.findMany({
+      orderBy: (fields) => [desc(fields.createdAt)],
+    });
 
     logger.info('webhook.account.fallback_lookup_started', {
       providerEventId,
       mediaId: event.mediaId,
+      mediaProductType: event.mediaProductType,
       candidateCount: candidates.length,
     });
 
     for (const candidate of candidates) {
       try {
         const accessToken = encryption.decrypt(candidate.encryptedAccessToken);
+
         const owner = await metaClient.getMediaOwner({ mediaId: event.mediaId, accessToken });
         if (owner?.id === candidate.instagramUserId) {
+          const allMatching = candidates.filter((c) => c.instagramUserId === owner.id);
           logger.info('webhook.account.resolved', {
             providerEventId,
             strategy: 'media_owner',
-            instagramAccountId: candidate.id,
-            organizationId: candidate.organizationId,
+            matchedCount: allMatching.length,
+            accountIds: allMatching.map((a) => a.id),
           });
-          return candidate;
+          return allMatching;
+        }
+
+        if (event.mediaProductType === 'STORY') {
+          const stories = await metaClient.listStories({
+            instagramUserId: candidate.instagramUserId,
+            accessToken,
+            limit: 50,
+          });
+          if (stories.some((story) => story.id === event.mediaId)) {
+            const allMatching = candidates.filter(
+              (c) => c.instagramUserId === candidate.instagramUserId
+            );
+            logger.info('webhook.account.resolved', {
+              providerEventId,
+              strategy: 'story_list_match',
+              matchedCount: allMatching.length,
+              accountIds: allMatching.map((a) => a.id),
+            });
+            return allMatching;
+          }
         }
       } catch {
         // Ignore token/permission mismatches for non-owning accounts
@@ -268,8 +375,9 @@ export class WebhookService {
       providerEventId,
       instagramUserId: event.instagramUserId,
       mediaId: event.mediaId,
+      mediaProductType: event.mediaProductType,
     });
-    return null;
+    return [];
   }
 
   static async ingestWebhook(payload: unknown) {
@@ -295,18 +403,20 @@ export class WebhookService {
         parentId: event.parentId,
         mediaId: event.mediaId,
         mediaProductType: event.mediaProductType,
+        hasPostback: Boolean(event.postbackPayload),
         textLength: event.text.length,
       });
 
       try {
-        const account = await this.resolveInstagramAccount(event, providerEventId);
+        const accounts = await this.resolveInstagramAccounts(event, providerEventId);
+        const primaryOrgId = accounts[0]?.organizationId ?? null;
 
         const [eventRecord] = await db
           .insert(schema.webhookEvents)
           .values({
             provider: 'instagram',
             providerEventId,
-            organizationId: account?.organizationId ?? null,
+            organizationId: primaryOrgId,
             payload: {
               ...event,
               occurredAt: event.occurredAt?.toISOString() ?? null,
@@ -327,7 +437,7 @@ export class WebhookService {
           providerEventId,
         });
 
-        if (!account) {
+        if (accounts.length === 0) {
           unknownAccounts += 1;
           logger.warn('webhook.event.unknown_account', {
             webhookEventId: eventRecord.id,
@@ -337,32 +447,53 @@ export class WebhookService {
           continue;
         }
 
-        await enqueueWebhookEvent(
-          {
-            type: 'PROCESS_INSTAGRAM_COMMENT',
+        const gateSessionId = this.extractGateSessionId(event);
+
+        for (const account of accounts) {
+          if (gateSessionId) {
+            await enqueueWebhookEvent(
+              {
+                type: 'VERIFY_FOLLOW_GATE',
+                webhookEventId: eventRecord.id,
+                instagramAccountId: account.id,
+                organizationId: account.organizationId,
+                gateSessionId,
+                senderIgsid: event.commenterId,
+              },
+              `${eventRecord.id}:${gateSessionId}`
+            );
+          } else {
+            await enqueueWebhookEvent(
+              {
+                type: 'PROCESS_INSTAGRAM_COMMENT',
+                webhookEventId: eventRecord.id,
+                instagramAccountId: account.id,
+                organizationId: account.organizationId,
+                event: {
+                  field: event.field,
+                  commentId: event.commentId,
+                  parentId: event.parentId,
+                  webhookInstagramUserId: event.instagramUserId,
+                  commenterId: event.commenterId,
+                  commenterUsername: event.commenterUsername,
+                  text: event.text,
+                  mediaId: event.mediaId,
+                  mediaProductType: event.mediaProductType,
+                },
+              },
+              `${eventRecord.id}:${account.id}`
+            );
+          }
+
+          queuedEvents += 1;
+          logger.info('webhook.event.queued_for_worker', {
             webhookEventId: eventRecord.id,
+            providerEventId,
             instagramAccountId: account.id,
             organizationId: account.organizationId,
-            event: {
-              field: event.field,
-              commentId: event.commentId,
-              commenterId: event.commenterId,
-              commenterUsername: event.commenterUsername,
-              text: event.text,
-              mediaId: event.mediaId,
-              mediaProductType: event.mediaProductType,
-            },
-          },
-          eventRecord.id
-        );
-
-        queuedEvents += 1;
-        logger.info('webhook.event.queued_for_worker', {
-          webhookEventId: eventRecord.id,
-          providerEventId,
-          instagramAccountId: account.id,
-          organizationId: account.organizationId,
-        });
+            jobType: gateSessionId ? 'VERIFY_FOLLOW_GATE' : 'PROCESS_INSTAGRAM_COMMENT',
+          });
+        }
       } catch (err) {
         failedEvents += 1;
         logger.error('webhook.event.ingest_failed', {
