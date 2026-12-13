@@ -9,6 +9,7 @@ export interface ParsedWebhookEvent {
   field: 'comments' | 'live_comments' | 'messages';
   instagramUserId: string;
   commentId: string; // For messages, this is message.mid
+  parentId: string | null;
   text: string;
   commenterId: string | null;
   commenterUsername: string | null;
@@ -58,6 +59,7 @@ function parseCommentValue(
     field,
     instagramUserId,
     commentId,
+    parentId: stringValue(value.parentId),
     text,
     commenterId: stringValue(value.sender_id) ?? stringValue(from?.id),
     commenterUsername: stringValue(from?.username),
@@ -104,6 +106,7 @@ function parseMessageValue(
     field: 'messages',
     instagramUserId,
     commentId,
+    parentId: null,
     text,
     commenterId,
     commenterUsername: null,
@@ -289,6 +292,7 @@ export class WebhookService {
         field: event.field,
         instagramUserId: event.instagramUserId,
         commentId: event.commentId,
+        parentId: event.parentId,
         mediaId: event.mediaId,
         mediaProductType: event.mediaProductType,
         textLength: event.text.length,

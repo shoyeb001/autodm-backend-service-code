@@ -32,11 +32,15 @@ interface StoredAction {
   cards?: DmCarouselCard[];
   imageUrl?: string;
   delaySeconds?: number;
+  replyToComment?: boolean;
+  commentReplies?: string[];
 }
 
 interface CommentEventInput {
   field: 'comments' | 'live_comments' | 'messages';
   commentId: string;
+  parentId?: string | null;
+  webhookInstagramUserId?: string | null;
   commenterId: string | null;
   commenterUsername: string | null;
   text: string;
@@ -60,6 +64,7 @@ interface SendDmMessage {
   instagramAccountId: string;
   organizationId: string;
   automationId: string;
+  eventField?: 'comments' | 'live_comments' | 'messages';
   commentId: string;
   recipientId?: string;
   action: StoredAction;
@@ -68,6 +73,7 @@ interface SendDmMessage {
 export type WorkerQueueMessage = ProcessCommentMessage | SendDmMessage;
 
 const MAX_DM_ATTEMPTS = 5;
+const DEFAULT_PUBLIC_COMMENT_REPLY = 'Sent you a DM! Check your requests 📩';
 
 function computeRateLimitBackoffSeconds(attemptCount: number, retryAfterSeconds?: number): number {
   if (retryAfterSeconds && retryAfterSeconds > 0) {
@@ -77,6 +83,18 @@ function computeRateLimitBackoffSeconds(attemptCount: number, retryAfterSeconds?
   const baseSeconds = 10 * Math.pow(2, Math.max(0, attemptCount - 1));
   const jitter = Math.floor(Math.random() * 10);
   return Math.min(900, baseSeconds + jitter);
+}
+
+function pickPublicCommentReply(action: StoredAction): string {
+  const candidates = (action.commentReplies ?? [])
+    .map((reply) => reply.trim())
+    .filter(Boolean);
+
+  if (candidates.length === 0) {
+    return DEFAULT_PUBLIC_COMMENT_REPLY;
+  }
+
+  return candidates[Math.floor(Math.random() * candidates.length)]!;
 }
 
 function normalizeText(value: string): string {
@@ -142,6 +160,7 @@ function normalizeLegacyEvent(message: ProcessCommentMessage): CommentEventInput
   return {
     field: 'comments',
     commentId,
+    parentId: typeof raw.parent_id === 'string' ? raw.parent_id : null,
     commenterId: typeof raw.from?.id === 'string' ? raw.from.id : null,
     commenterUsername: typeof raw.from?.username === 'string' ? raw.from.username : null,
     text: typeof raw.text === 'string' ? raw.text : '',
@@ -197,6 +216,40 @@ export class DmSenderService {
     }
 
     const db = getDb();
+
+    // Infinite-loop guard: skip child replies posted by our own connected account
+    if (event.field === 'comments' && event.parentId) {
+      const ownAccount = await db.query.instagramAccounts.findFirst({
+        where: and(
+          eq(schema.instagramAccounts.id, instagramAccountId),
+          eq(schema.instagramAccounts.organizationId, organizationId)
+        ),
+        columns: {
+          instagramUserId: true,
+          username: true,
+        },
+      });
+
+      const isSelfById =
+        Boolean(event.commenterId) &&
+        (event.commenterId === ownAccount?.instagramUserId ||
+          event.commenterId === event.webhookInstagramUserId);
+
+      const isSelfByUsername =
+        Boolean(event.commenterUsername) &&
+        Boolean(ownAccount?.username) &&
+        event.commenterUsername!.toLowerCase() === ownAccount!.username.toLowerCase();
+
+      if (isSelfById || isSelfByUsername) {
+        logger.info('worker.comment.self_reply_skipped', {
+          webhookEventId,
+          instagramAccountId,
+          commentId: event.commentId,
+          parentId: event.parentId,
+        });
+        return;
+      }
+    }
 
     const activeAutomations = await db.query.automations.findMany({
       where: and(
@@ -259,6 +312,7 @@ export class DmSenderService {
         triggerType: trigger.type,
         executionId: executionState.executionId,
         dmType: action.dmType || 'MESSAGE',
+        replyToComment: Boolean(action.replyToComment),
       });
 
       const isLiveComment = event.field === 'live_comments';
@@ -295,6 +349,7 @@ export class DmSenderService {
             instagramAccountId,
             organizationId,
             automationId: auto.id,
+            eventField: event.field,
             commentId: event.commentId,
             ...(event.field === 'messages' && event.commenterId
               ? { recipientId: event.commenterId }
@@ -320,6 +375,7 @@ export class DmSenderService {
         instagramAccountId,
         organizationId,
         automationId: auto.id,
+        eventField: event.field,
         commentId: event.commentId,
         ...(event.field === 'messages' && event.commenterId
           ? { recipientId: event.commenterId }
@@ -490,6 +546,35 @@ export class DmSenderService {
         hasRecipientId: Boolean(reply.recipient_id),
         durationMs: Date.now() - startedAt,
       });
+
+      // Public comment auto-reply runs after DM succeeds (standard feed/reel comments only)
+      const isStandardComment = !job.eventField || job.eventField === 'comments';
+      if (job.action.replyToComment && isStandardComment && !job.recipientId) {
+        try {
+          const replyText = pickPublicCommentReply(job.action);
+          const commentReplyResult = await instagramClient.replyToComment({
+            commentId: job.commentId,
+            message: replyText,
+            accessToken,
+          });
+
+          logger.info('worker.comment_reply.succeeded', {
+            webhookEventId: job.webhookEventId,
+            automationId: job.automationId,
+            commentId: job.commentId,
+            replyId: commentReplyResult.id,
+          });
+        } catch (replyErr) {
+          // Do not throw: DM already delivered, so retrying would send a duplicate DM
+          logger.warn('worker.comment_reply.failed', {
+            webhookEventId: job.webhookEventId,
+            automationId: job.automationId,
+            commentId: job.commentId,
+            errorCode: replyErr instanceof InstagramApiError ? String(replyErr.code) : 'UNKNOWN_ERROR',
+            errorMessage: sanitizeLogMessage(replyErr),
+          });
+        }
+      }
     } catch (err: any) {
       const isApiError = err instanceof InstagramApiError;
       const retryable = isApiError ? err.retryable : false;
