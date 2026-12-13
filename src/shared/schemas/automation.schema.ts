@@ -41,6 +41,11 @@ export const createAutomationSchema = z.object({
     cards: z.array(cardSchema).max(3).optional(),
     imageUrl: z.string().trim().url().max(2048).optional(),
     delaySeconds: z.number().int().min(0).max(86400).optional(),
+    replyToComment: z.boolean().optional(),
+    commentReplies: z
+      .array(z.string().trim().min(1, 'Comment reply cannot be empty').max(300))
+      .max(10)
+      .optional(),
   }),
 });
 

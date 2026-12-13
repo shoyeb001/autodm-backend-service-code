@@ -397,6 +397,67 @@ export class MetaInstagramClient {
     return result;
   }
 
+  async replyToComment(input: {
+    commentId: string;
+    message: string;
+    accessToken: string;
+  }): Promise<{ id: string | null }> {
+    const startedAt = Date.now();
+    const url = new URL(`https://graph.instagram.com/${this.graphApiVersion}/${input.commentId}/replies`);
+    url.searchParams.set('message', input.message.trim().slice(0, 300));
+    logger.info('meta.api.reply_to_comment.started', {
+      commentId: input.commentId,
+      replyLength: input.message.trim().length,
+    });
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+      }
+    });
+
+    const rawText = await response.text();
+    let payload: any = {};
+    try {
+      payload = rawText ? JSON.parse(rawText) : {};
+    } catch (error) {
+      payload = {};
+    }
+
+    if (!response.ok || payload?.error || payload?.error_message) {
+      const numericCode = Number(payload?.error?.code ?? payload?.code);
+      const code = !Number.isNaN(numericCode) ? numericCode : response.status;
+      const safeMessage = sanitizeLogMessage(
+        payload?.error?.message ??
+        payload?.error_message ??
+        `Instagram comment reply error (${response.status})`
+      );
+      const rateLimited =
+        response.status === 429 ||
+        (!Number.isNaN(numericCode) && META_RATE_LIMIT_CODES.has(numericCode));
+      const retryable =
+        rateLimited || Boolean(payload?.error?.is_transient) || response.status >= 500;
+      logger.warn('meta.api.reply_to_comment.failed', {
+        commentId: input.commentId,
+        httpStatus: response.status,
+        errorCode: code,
+        errorSubcode: payload?.error?.error_subcode ?? null,
+        errorMessage: safeMessage,
+        rateLimited,
+        durationMs: Date.now() - startedAt,
+      });
+      throw new InstagramApiError(code, safeMessage, retryable, rateLimited);
+    }
+    const replyId = payload?.id ? String(payload.id) : null;
+    logger.info('meta.api.reply_to_comment.succeeded', {
+      commentId: input.commentId,
+      replyId,
+      durationMs: Date.now() - startedAt,
+    });
+    return { id: replyId };
+  }
+
 }
 
 function buildMessagePayload(input: SendPrivateReplyInput) {
